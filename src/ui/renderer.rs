@@ -4,7 +4,7 @@ use crate::commands::ManagedCommand;
 use crate::config::{Config, Theme};
 use crate::history::FuzzyMatch;
 use crate::monitor::{ProcessSort, SystemSnapshot};
-use crate::terminal::grid::TerminalGrid;
+use crate::terminal::grid::{SearchMatch, TerminalGrid};
 use crate::ui::chrome::status_bar::render_status_bar;
 use crate::ui::chrome::tab_bar::{render_tab_bar, render_util_tooltip};
 use crate::ui::docker_view::{DockerViewState, render_docker_view};
@@ -13,7 +13,9 @@ use crate::ui::views::commands_render::render_commands_view;
 use crate::ui::views::history_render::render_history_palette;
 use crate::ui::views::monitor_render::render_monitor_view;
 use crate::ui::views::settings_render::render_settings_view;
-use crate::ui::views::terminal_render::{render_completion_popup, render_terminal_grid};
+use crate::ui::views::terminal_render::{
+    render_completion_popup, render_search_bar, render_terminal_grid,
+};
 use crate::ui::views::usage_render::render_usage_view;
 use crate::ui::widgets::toast::render_toast;
 use crate::usage::{TimeRange, UsageReport};
@@ -100,6 +102,17 @@ pub struct MonitorViewState<'a> {
 pub struct TabSummary {
     pub title: String,
     pub exited: bool,
+    pub has_bell: bool,
+    pub confirm_close: bool,
+}
+
+pub struct SearchBarView<'a> {
+    pub query: &'a str,
+    pub cursor: usize,
+    pub case_sensitive: bool,
+    pub total_matches: usize,
+    pub current_match: usize,
+    pub cursor_blink_on: bool,
 }
 
 pub struct HistoryPaletteView<'a> {
@@ -132,6 +145,11 @@ pub fn render_frame(
     active_tab: usize,
     grid: &TerminalGrid,
     selection: Option<((usize, usize), (usize, usize))>,
+    search_matches: &[SearchMatch],
+    active_match: Option<usize>,
+    hovered_link: Option<(usize, usize, usize)>,
+    search_bar: Option<&SearchBarView<'_>>,
+    renaming_tab: Option<(usize, &str, usize, bool)>,
     cursor_blink_on: bool,
     history_palette: Option<&HistoryPaletteView<'_>>,
     usage_view: Option<&UsageViewState<'_>>,
@@ -162,6 +180,7 @@ pub fn render_frame(
             docker_view.is_some(),
             active_commands_count,
             docker_running,
+            renaming_tab,
         )
     } else {
         let strip = top_reserved(cfg) as i32;
@@ -194,11 +213,14 @@ pub fn render_frame(
             font,
             grid,
             selection,
+            search_matches,
+            active_match,
+            hovered_link,
             cursor_blink_on,
         );
 
         // Floating Tab Completion Popup (right below cursor)
-        if history_palette.is_none() {
+        if history_palette.is_none() && search_bar.is_none() {
             if let Some(ref popup) = grid.completion_popup {
                 render_completion_popup(
                     &mut canvas,
@@ -212,6 +234,10 @@ pub fn render_frame(
                     popup,
                 );
             }
+        }
+
+        if let Some(sb) = search_bar {
+            render_search_bar(&mut canvas, width, vp_y, theme, font, sb, &mut hit_zones);
         }
     }
 

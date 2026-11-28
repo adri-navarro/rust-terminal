@@ -4,11 +4,12 @@ use crate::completer::CompletionKind;
 use crate::config::{Config, Theme};
 use crate::terminal::grid::{
     FLAG_BOLD, FLAG_DIM, FLAG_INVERSE, FLAG_ITALIC, FLAG_STRIKE, FLAG_UNDERLINE, PopupState,
-    TerminalGrid,
+    SearchMatch, TerminalGrid,
 };
-use crate::ui::canvas::Canvas;
-use crate::ui::chrome::tab_bar::{STATUS_BAR_H, top_reserved_shown};
+use crate::ui::canvas::{Canvas, Rect};
+use crate::ui::chrome::tab_bar::{STATUS_BAR_H, TabBarHitZones, top_reserved_shown};
 use crate::ui::font::{FontEngine, FontStyle};
+use crate::ui::renderer::SearchBarView;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_terminal_grid(
@@ -22,6 +23,9 @@ pub(crate) fn render_terminal_grid(
     font: &mut FontEngine,
     grid: &TerminalGrid,
     selection: Option<((usize, usize), (usize, usize))>,
+    search_matches: &[SearchMatch],
+    active_match: Option<usize>,
+    hovered_link: Option<(usize, usize, usize)>,
     cursor_blink_on: bool,
 ) {
     let cell_w = font.cell_w;
@@ -38,6 +42,7 @@ pub(crate) fn render_terminal_grid(
         if py >= (vp_y + vp_h) as i32 {
             break;
         }
+        let abs_row = grid.abs_row_for_vis_row(r);
 
         for (c, cell) in row_cells.iter().enumerate().take(grid.cols) {
             let px = (vp_x + c * cell_w) as i32;
@@ -53,6 +58,21 @@ pub(crate) fn render_terminal_grid(
             }
             if cell.flags & FLAG_DIM != 0 {
                 fg = fg.dim(bg);
+            }
+
+            // Search match highlight (current match gets vivid warning fill; others get soft tint)
+            if !search_matches.is_empty() {
+                if let Some(m_idx) = search_matches
+                    .iter()
+                    .position(|m| m.abs_row == abs_row && c >= m.start_col && c < m.end_col)
+                {
+                    if active_match == Some(m_idx) {
+                        bg = theme.warning;
+                        fg = theme.bg;
+                    } else {
+                        bg = theme.accent_soft;
+                    }
+                }
             }
 
             let is_selected = norm_sel
@@ -76,7 +96,11 @@ pub(crate) fn render_terminal_grid(
                 canvas.draw_cell_glyph(font, cell.ch, style, px, py, baseline, fg);
             }
 
-            if cell.flags & FLAG_UNDERLINE != 0 {
+            let is_link_hover = hovered_link
+                .is_some_and(|(lr, ls, le)| lr == r && c >= ls && c <= le);
+            if is_link_hover {
+                canvas.fill_rect(px, py + baseline + 2, cell_w as i32, 1, theme.info);
+            } else if cell.flags & FLAG_UNDERLINE != 0 {
                 canvas.fill_rect(px, py + baseline + 2, cell_w as i32, 1, fg);
             }
             if cell.flags & FLAG_STRIKE != 0 {
@@ -258,4 +282,141 @@ pub(crate) fn render_completion_popup(
         );
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_search_bar(
+    canvas: &mut Canvas<'_>,
+    width: usize,
+    vp_y: usize,
+    theme: &Theme,
+    font: &mut FontEngine,
+    view: &SearchBarView<'_>,
+    zones: &mut TabBarHitZones,
+) {
+    let bar_w = 380i32.min((width as i32) - 24).max(240);
+    let bar_h = 36i32;
+    let x = (width as i32) - bar_w - 14;
+    let y = (vp_y as i32) + 8;
+
+    let bar_rect = Rect {
+        x,
+        y,
+        w: bar_w,
+        h: bar_h,
+    };
+    zones.search_bar = Some(bar_rect);
+
+    canvas.draw_shadow(x, y, bar_w, bar_h, 8);
+    canvas.fill_rounded_rect(x, y, bar_w, bar_h, 8, theme.surface, 250);
+    canvas.stroke_rounded_rect(x, y, bar_w, bar_h, 8, theme.accent, 220);
+
+    // Right-aligned buttons: [×] [↓] [↑] [Aa]
+    let btn_h = 24i32;
+    let btn_y = y + (bar_h - btn_h) / 2;
+    let close_r = Rect { x: x + bar_w - 30, y: btn_y, w: 24, h: btn_h };
+    let next_r = Rect { x: close_r.x - 26, y: btn_y, w: 24, h: btn_h };
+    let prev_r = Rect { x: next_r.x - 26, y: btn_y, w: 24, h: btn_h };
+    let case_r = Rect { x: prev_r.x - 32, y: btn_y, w: 28, h: btn_h };
+
+    zones.search_close_btn = Some(close_r);
+    zones.search_next_btn = Some(next_r);
+    zones.search_prev_btn = Some(prev_r);
+    zones.search_case_btn = Some(case_r);
+
+    // Case sensitivity toggle pill
+    let case_bg = if view.case_sensitive { theme.accent_soft } else { theme.surface_alt };
+    let case_fg = if view.case_sensitive { theme.accent } else { theme.fg_muted };
+    canvas.fill_rounded_rect(case_r.x, case_r.y, case_r.w, case_r.h, 5, case_bg, 255);
+    canvas.draw_text_clipped(
+        font,
+        "Aa",
+        FontStyle::Bold,
+        11.5,
+        case_r.x + 5,
+        case_r.y + 16,
+        case_r.x + case_r.w - 2,
+        case_fg,
+    );
+
+    // Prev / Next / Close
+    for (rect, label, sz) in [(prev_r, "↑", 14.0), (next_r, "↓", 14.0), (close_r, "×", 16.0)] {
+        canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5, theme.surface_alt, 200);
+        let tw = font.measure_text(label, sz);
+        canvas.draw_text_clipped(
+            font,
+            label,
+            FontStyle::Regular,
+            sz,
+            rect.x + (rect.w - tw) / 2,
+            rect.y + 17,
+            rect.x + rect.w,
+            theme.fg_muted,
+        );
+    }
+
+    // Match counter
+    let count_str = if view.query.is_empty() {
+        String::new()
+    } else if view.total_matches == 0 {
+        "0/0".to_string()
+    } else {
+        format!("{}/{}", view.current_match + 1, view.total_matches)
+    };
+    let count_w = if count_str.is_empty() {
+        0
+    } else {
+        font.measure_text(&count_str, 11.5) + 8
+    };
+    let count_x = case_r.x - count_w - 4;
+    if !count_str.is_empty() {
+        let count_color = if view.total_matches == 0 {
+            theme.danger
+        } else {
+            theme.fg_muted
+        };
+        canvas.draw_text_clipped(
+            font,
+            &count_str,
+            FontStyle::Regular,
+            11.5,
+            count_x,
+            y + 22,
+            case_r.x - 4,
+            count_color,
+        );
+    }
+
+    // Input text + cursor
+    let tx = x + 12;
+    let max_x = count_x - 6;
+    if view.query.is_empty() {
+        canvas.draw_text_clipped(
+            font,
+            "Find in scrollback...",
+            FontStyle::Regular,
+            13.0,
+            tx,
+            y + 22,
+            max_x,
+            theme.fg_muted,
+        );
+    } else {
+        canvas.draw_text_clipped(
+            font,
+            view.query,
+            FontStyle::Regular,
+            13.0,
+            tx,
+            y + 22,
+            max_x,
+            theme.fg,
+        );
+    }
+    if view.cursor_blink_on {
+        let prefix = &view.query[..view.cursor.min(view.query.len())];
+        let cx = (tx + font.measure_text(prefix, 13.0)).min(max_x - 2);
+        canvas.fill_rect(cx, y + 9, 2, 18, theme.cursor);
+    }
+}
+
 

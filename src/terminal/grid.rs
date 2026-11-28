@@ -46,6 +46,8 @@ pub struct Cell {
     pub fg: ColorSpec,
     pub bg: ColorSpec,
     pub flags: u8,
+    /// 1-based index into `TerminalGrid::hyperlinks`, or `0` for no OSC 8 hyperlink.
+    pub hyperlink_id: u16,
 }
 
 impl Default for Cell {
@@ -55,8 +57,19 @@ impl Default for Cell {
             fg: ColorSpec::DefaultFg,
             bg: ColorSpec::DefaultBg,
             flags: 0,
+            hyperlink_id: 0,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Absolute row index: `0..scrollback.len()` are scrollback lines,
+    /// `scrollback.len()..scrollback.len()+rows` are live screen lines (or `0..rows` on alt screen).
+    pub abs_row: usize,
+    pub start_col: usize,
+    /// Exclusive end column.
+    pub end_col: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -94,12 +107,15 @@ pub struct TerminalGrid {
     cur_fg: ColorSpec,
     cur_bg: ColorSpec,
     cur_flags: u8,
+    cur_hyperlink: u16,
+    hyperlinks: Vec<String>,
 
     pub bracketed_paste: bool,
     pub app_cursor_keys: bool,
     pub mouse_sgr: bool,
     /// Bitmask of enabled tracking modes: 1 = 1000, 2 = 1002, 4 = 1003.
     mouse_modes: u8,
+    pub bell_rung: bool,
     pub title: String,
     pub cwd: String,
     pub git_branch: String,
@@ -131,10 +147,13 @@ impl TerminalGrid {
             cur_fg: ColorSpec::DefaultFg,
             cur_bg: ColorSpec::DefaultBg,
             cur_flags: 0,
+            cur_hyperlink: 0,
+            hyperlinks: Vec::new(),
             bracketed_paste: false,
             app_cursor_keys: false,
             mouse_sgr: false,
             mouse_modes: 0,
+            bell_rung: false,
             title: "itsadri".to_string(),
             cwd: String::new(),
             git_branch: String::new(),
@@ -253,7 +272,227 @@ impl TerminalGrid {
             fg: self.cur_fg,
             bg: self.cur_bg,
             flags: 0,
+            hyperlink_id: 0,
         }
+    }
+
+    fn intern_hyperlink(&mut self, url: &str) -> u16 {
+        if url.is_empty() {
+            return 0;
+        }
+        if let Some(last) = self.hyperlinks.last() {
+            if last == url {
+                return self.hyperlinks.len() as u16;
+            }
+        }
+        if let Some(pos) = self.hyperlinks.iter().rposition(|u| u == url) {
+            return (pos + 1) as u16;
+        }
+        if self.hyperlinks.len() >= u16::MAX as usize {
+            return 0;
+        }
+        self.hyperlinks.push(url.to_string());
+        self.hyperlinks.len() as u16
+    }
+
+    /// Absolute row index corresponding to visual row `vis_row` (0..rows).
+    pub fn abs_row_for_vis_row(&self, vis_row: usize) -> usize {
+        if self.is_alt_screen() {
+            return vis_row;
+        }
+        let sb_len = self.scrollback.len();
+        let offset = self.scroll_offset.min(sb_len);
+        sb_len - offset + vis_row
+    }
+
+    /// Scroll the viewport so `abs_row` is visible (centered if currently off-screen).
+    pub fn scroll_to_abs_row(&mut self, abs_row: usize) {
+        if self.is_alt_screen() {
+            return;
+        }
+        let sb_len = self.scrollback.len();
+        let cur_top = sb_len.saturating_sub(self.scroll_offset.min(sb_len));
+        let cur_bot = cur_top + self.rows;
+        if abs_row >= cur_top && abs_row < cur_bot {
+            return;
+        }
+        let desired_top = abs_row.saturating_sub(self.rows / 2);
+        self.scroll_offset = sb_len.saturating_sub(desired_top).min(sb_len);
+    }
+
+    /// Search scrollback + live screen for all non-overlapping occurrences of `query`.
+    pub fn search(&self, query: &str, case_sensitive: bool) -> Vec<SearchMatch> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let needle_chars: Vec<char> = if case_sensitive {
+            query.chars().collect()
+        } else {
+            query.to_lowercase().chars().collect()
+        };
+        let nlen = needle_chars.len();
+        if nlen == 0 {
+            return Vec::new();
+        }
+
+        let mut matches = Vec::new();
+        let scan_row = |abs_row: usize, row: &[Cell], out: &mut Vec<SearchMatch>| {
+            if row.len() < nlen {
+                return;
+            }
+            if case_sensitive {
+                let mut col = 0;
+                while col + nlen <= row.len() {
+                    if (0..nlen).all(|k| row[col + k].ch == needle_chars[k]) {
+                        out.push(SearchMatch {
+                            abs_row,
+                            start_col: col,
+                            end_col: col + nlen,
+                        });
+                        col += nlen;
+                    } else {
+                        col += 1;
+                    }
+                }
+            } else {
+                // Map each lowercased char back to its source column index.
+                let mut lowered: Vec<char> = Vec::with_capacity(row.len());
+                let mut col_map: Vec<usize> = Vec::with_capacity(row.len());
+                for (c_idx, cell) in row.iter().enumerate() {
+                    for lc in cell.ch.to_lowercase() {
+                        lowered.push(lc);
+                        col_map.push(c_idx);
+                    }
+                }
+                if lowered.len() < nlen {
+                    return;
+                }
+                let mut i = 0;
+                while i + nlen <= lowered.len() {
+                    if lowered[i..i + nlen] == needle_chars[..] {
+                        let start_col = col_map[i];
+                        let end_col = col_map[i + nlen - 1] + 1;
+                        out.push(SearchMatch {
+                            abs_row,
+                            start_col,
+                            end_col,
+                        });
+                        i += nlen;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        };
+
+        if self.is_alt_screen() {
+            for (r, row) in self.cells.iter().enumerate() {
+                scan_row(r, row, &mut matches);
+            }
+        } else {
+            let sb_len = self.scrollback.len();
+            for (r, row) in self.scrollback.iter().enumerate() {
+                scan_row(r, row, &mut matches);
+            }
+            for (r, row) in self.cells.iter().enumerate() {
+                scan_row(sb_len + r, row, &mut matches);
+            }
+        }
+        matches
+    }
+
+    /// Detect an OSC 8 hyperlink or plain-text `http(s)://` URL at `(vis_row, col)`.
+    /// Returns `(start_col, end_col_inclusive, url)`.
+    pub fn url_at(&self, vis_row: usize, col: usize) -> Option<(usize, usize, String)> {
+        let row = self.visible_row(vis_row)?;
+        let cell = row.get(col)?;
+        if cell.hyperlink_id != 0 {
+            let id = cell.hyperlink_id;
+            let url = self.hyperlinks.get((id - 1) as usize)?.clone();
+            let mut start = col;
+            while start > 0 && row[start - 1].hyperlink_id == id {
+                start -= 1;
+            }
+            let mut end = col;
+            while end + 1 < row.len() && row[end + 1].hyperlink_id == id {
+                end += 1;
+            }
+            return Some((start, end, url));
+        }
+
+        // Plain-text http:// or https:// detection on the visible row.
+        let line: String = row.iter().map(|c| c.ch).collect();
+        let chars: Vec<char> = row.iter().map(|c| c.ch).collect();
+        if col >= chars.len() || chars[col].is_whitespace() {
+            return None;
+        }
+        // Scan for "http://" or "https://" spans overlapping `col`.
+        let mut byte_pos = 0;
+        let mut char_idx = 0;
+        let bytes = line.as_bytes();
+        while byte_pos < bytes.len() {
+            let rest = &line[byte_pos..];
+            let scheme_len = if rest.starts_with("https://") {
+                8
+            } else if rest.starts_with("http://") {
+                7
+            } else {
+                let ch = rest.chars().next()?;
+                byte_pos += ch.len_utf8();
+                char_idx += 1;
+                continue;
+            };
+
+            let start_col = char_idx;
+            let mut end_col = start_col + scheme_len;
+            while end_col < chars.len() {
+                let c = chars[end_col];
+                if c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '`') {
+                    break;
+                }
+                end_col += 1;
+            }
+            // Trim trailing sentence punctuation while keeping balanced parens/brackets.
+            while end_col > start_col + scheme_len {
+                let last = chars[end_col - 1];
+                let should_trim = match last {
+                    '.' | ',' | ';' | ':' | '!' | '?' => true,
+                    ')' => {
+                        let span = &chars[start_col..end_col];
+                        span.iter().filter(|&&c| c == ')').count()
+                            > span.iter().filter(|&&c| c == '(').count()
+                    }
+                    ']' => {
+                        let span = &chars[start_col..end_col];
+                        span.iter().filter(|&&c| c == ']').count()
+                            > span.iter().filter(|&&c| c == '[').count()
+                    }
+                    _ => false,
+                };
+                if should_trim {
+                    end_col -= 1;
+                } else {
+                    break;
+                }
+            }
+
+            if end_col > start_col + scheme_len && col >= start_col && col < end_col {
+                let url: String = chars[start_col..end_col].iter().collect();
+                return Some((start_col, end_col - 1, url));
+            }
+
+            // Advance past this candidate
+            let advance_chars = (end_col - start_col).max(1);
+            for _ in 0..advance_chars {
+                if byte_pos < bytes.len() {
+                    if let Some(ch) = line[byte_pos..].chars().next() {
+                        byte_pos += ch.len_utf8();
+                        char_idx += 1;
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn push_scrollback(&mut self, line: Vec<Cell>) {
@@ -516,6 +755,7 @@ impl Perform for TerminalGrid {
                 fg: self.cur_fg,
                 bg: self.cur_bg,
                 flags: self.cur_flags,
+                hyperlink_id: self.cur_hyperlink,
             };
         }
 
@@ -528,6 +768,9 @@ impl Perform for TerminalGrid {
 
     fn execute(&mut self, byte: u8) {
         match byte {
+            0x07 => {
+                self.bell_rung = true;
+            }
             b'\r' => {
                 self.cursor_col = 0;
                 self.wrap_next = false;
@@ -811,6 +1054,7 @@ impl Perform for TerminalGrid {
                 self.cur_fg = ColorSpec::DefaultFg;
                 self.cur_bg = ColorSpec::DefaultBg;
                 self.cur_flags = 0;
+                self.cur_hyperlink = 0;
                 self.scroll_top = 0;
                 self.scroll_bottom = rows - 1;
             }
@@ -844,6 +1088,14 @@ impl Perform for TerminalGrid {
                         }
                     }
                 }
+            }
+            "8" => {
+                // OSC 8 ; params ; URI ST
+                let uri = params
+                    .get(2)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                self.cur_hyperlink = self.intern_hyperlink(uri);
             }
             "777" => {
                 let kind = params
@@ -903,4 +1155,67 @@ impl Perform for TerminalGrid {
     fn hook(&mut self, _params: &Params, _intermediates: &[u8], _ignore: bool, _action: char) {}
     fn put(&mut self, _byte: u8) {}
     fn unhook(&mut self) {}
+}
+
+#[cfg(test)]
+mod ux_tests {
+    use super::*;
+
+    fn feed(grid: &mut TerminalGrid, s: &str) {
+        let mut parser = vte::Parser::new();
+        parser.advance(grid, s.as_bytes());
+    }
+
+    #[test]
+    fn bell_sets_flag() {
+        let mut g = TerminalGrid::new(40, 5, 100);
+        assert!(!g.bell_rung);
+        feed(&mut g, "hello\x07world");
+        assert!(g.bell_rung);
+    }
+
+    #[test]
+    fn search_finds_scrollback_and_live_matches_and_scrolls() {
+        let mut g = TerminalGrid::new(40, 3, 100);
+        feed(&mut g, "alpha one\r\n");
+        feed(&mut g, "beta two\r\n");
+        feed(&mut g, "ALPHA three\r\n");
+        feed(&mut g, "gamma four\r\n");
+        feed(&mut g, "alpha five");
+
+        assert!(g.scrollback.len() >= 2);
+        let ci = g.search("alpha", false);
+        assert_eq!(ci.len(), 3);
+        let cs = g.search("alpha", true);
+        assert_eq!(cs.len(), 2);
+
+        g.scroll_to_abs_row(ci[0].abs_row);
+        assert!(g.scroll_offset > 0);
+        assert_eq!(g.abs_row_for_vis_row(0), ci[0].abs_row);
+    }
+
+    #[test]
+    fn url_at_detects_plain_text_and_balanced_parens() {
+        let mut g = TerminalGrid::new(80, 3, 100);
+        feed(
+            &mut g,
+            "see (https://en.wikipedia.org/wiki/Rust_(lang)).",
+        );
+        let hit = g.url_at(0, 10).expect("should detect URL");
+        assert_eq!(hit.2, "https://en.wikipedia.org/wiki/Rust_(lang)");
+        assert!(g.url_at(0, 0).is_none());
+    }
+
+    #[test]
+    fn url_at_detects_osc8_hyperlink() {
+        let mut g = TerminalGrid::new(80, 3, 100);
+        feed(
+            &mut g,
+            "click \x1b]8;;https://example.com/docs\x07here\x1b]8;;\x07 now",
+        );
+        let hit = g.url_at(0, 7).expect("should detect OSC 8 link");
+        assert_eq!(hit, (6, 9, "https://example.com/docs".to_string()));
+        assert!(g.url_at(0, 2).is_none());
+        assert!(g.url_at(0, 11).is_none());
+    }
 }

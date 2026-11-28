@@ -17,9 +17,12 @@ pub struct TerminalTab {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Box<dyn MasterPty + Send>,
     child_killer: Box<dyn ChildKiller + Send + Sync>,
+    child_pid: Option<u32>,
     pub exited: Arc<AtomicBool>,
     pub dirty: Arc<AtomicBool>,
     pub selection: Option<((usize, usize), (usize, usize))>,
+    pub custom_title: Option<String>,
+    pub has_bell: bool,
 }
 
 impl Drop for TerminalTab {
@@ -89,6 +92,7 @@ impl TerminalTab {
             .slave
             .spawn_command(cmd)
             .map_err(|e| TerminalError::SpawnShell(e.to_string()))?;
+        let child_pid = child.process_id();
         let child_killer = child.clone_killer();
         drop(pair.slave);
 
@@ -158,9 +162,12 @@ impl TerminalTab {
             writer,
             master: pair.master,
             child_killer,
+            child_pid,
             exited,
             dirty,
             selection: None,
+            custom_title: None,
+            has_bell: false,
         })
     }
 
@@ -188,6 +195,22 @@ impl TerminalTab {
 
     pub fn is_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    /// True if a foreground process other than the initial shell is currently controlling the PTY.
+    pub fn has_foreground_child(&self) -> bool {
+        if self.is_exited() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            if let (Some(shell_pid), Some(fg_pgrp)) =
+                (self.child_pid, self.master.process_group_leader())
+            {
+                return fg_pgrp > 0 && (fg_pgrp as u32) != shell_pid;
+            }
+        }
+        false
     }
 
     pub fn cwd_path(&self) -> Option<PathBuf> {

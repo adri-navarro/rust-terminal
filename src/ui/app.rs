@@ -10,20 +10,24 @@ use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
 use crate::ui::key_encoding::{encode_mouse_wheel, matches_configured_shortcut};
 use crate::ui::renderer::{
     CommandFormField, CommandFormView, CommandsViewState, HistoryPaletteView, MonitorViewState,
-    SettingsViewState, TabBarHitZones, TabSummary, UsageViewState, UtilButton, render_frame,
-    top_reserved, viewport_bounds,
+    SearchBarView, SettingsViewState, TabBarHitZones, TabSummary, UsageViewState, UtilButton,
+    render_frame, top_reserved, viewport_bounds,
 };
+use crate::ui::text_input::TextInput;
 use crate::ui::views::commands_ctrl::{CommandFormMode, CommandsTabState};
 use crate::ui::views::docker_ctrl::{DockerFormMode, DockerTabState};
 use crate::ui::views::history_ctrl::HistoryPaletteState;
 use crate::ui::views::monitor_ctrl::MonitorTabState;
+use crate::ui::views::search_ctrl::SearchState;
 use crate::ui::views::settings_ctrl::{SettingsTabState, settings_max_scroll};
 use crate::ui::views::usage_ctrl::UsageTabState;
+use crate::ui::widgets::text_input_key::{TextInputOutcome, apply_text_input_key};
 use crate::usage::UsageReport;
 use arboard::Clipboard;
 use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,7 +37,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 #[derive(Debug)]
 pub enum UserEvent {
@@ -84,12 +88,20 @@ pub(crate) struct TerminalApp {
     pub(crate) click_count: u8,
 
     pub(crate) palette: HistoryPaletteState,
+    pub(crate) search: SearchState,
     pub(crate) usage: UsageTabState,
     pub(crate) monitor: MonitorTabState,
     pub(crate) commands: CommandsTabState,
     pub(crate) settings: SettingsTabState,
     pub(crate) docker: DockerTabState,
     pub(crate) toast: Option<(String, Instant)>,
+
+    pub(crate) hovered_link: Option<(usize, usize, usize, String)>,
+    pub(crate) scroll_pixel_accum: f64,
+    pub(crate) tab_rename: Option<(usize, TextInput)>,
+    pub(crate) tab_last_click: Option<(usize, Instant)>,
+    pub(crate) dragging_tab: Option<(usize, f64, bool)>,
+    pub(crate) pending_close_tab: Option<(usize, Instant)>,
 
     pub(crate) cursor_blink_on: bool,
     pub(crate) last_blink: Instant,
@@ -148,12 +160,19 @@ impl TerminalApp {
             titlebar_last_click: None,
             click_count: 0,
             palette: HistoryPaletteState::new(),
+            search: SearchState::new(),
             usage: UsageTabState::new(),
             monitor: MonitorTabState::new(),
             commands: CommandsTabState::new(),
             settings: SettingsTabState::new(),
             docker: DockerTabState::new(),
             toast: None,
+            hovered_link: None,
+            scroll_pixel_accum: 0.0,
+            tab_rename: None,
+            tab_last_click: None,
+            dragging_tab: None,
+            pending_close_tab: None,
             cursor_blink_on: true,
             last_blink: Instant::now(),
             last_input: Instant::now(),
@@ -196,9 +215,197 @@ impl TerminalApp {
         }
     }
 
+    pub(crate) fn select_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.active_tab = idx;
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.has_bell = false;
+            if let Ok(mut g) = tab.grid.lock() {
+                g.bell_rung = false;
+            }
+        }
+        self.pending_close_tab = None;
+        self.hovered_link = None;
+        if self.search.open {
+            self.refresh_search(true);
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn start_tab_rename(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let initial = tab.custom_title.clone().unwrap_or_else(|| {
+            tab.grid
+                .lock()
+                .map(|g| g.title.clone())
+                .unwrap_or_default()
+        });
+        let mut input = TextInput::new();
+        input.set(initial);
+        self.tab_rename = Some((idx, input));
+        self.last_input = Instant::now();
+        self.cursor_blink_on = true;
+        self.request_redraw();
+    }
+
+    pub(crate) fn commit_tab_rename(&mut self) {
+        if let Some((idx, input)) = self.tab_rename.take() {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                let trimmed = input.as_str().trim();
+                tab.custom_title = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn handle_tab_rename_key(&mut self, key: &Key, text: Option<&str>) {
+        let ctrl = self.modifiers.control_key();
+        let cmd = self.cmd_or_ctrl();
+        let shift = self.modifiers.shift_key();
+        let alt = self.modifiers.alt_key();
+
+        match key {
+            Key::Named(NamedKey::Enter) => {
+                self.commit_tab_rename();
+                return;
+            }
+            Key::Named(NamedKey::Escape) => {
+                self.tab_rename = None;
+                self.request_redraw();
+                return;
+            }
+            Key::Character(c) if cmd && !alt && !shift && c.eq_ignore_ascii_case("v") => {
+                self.paste_clipboard();
+                return;
+            }
+            _ => {}
+        }
+
+        let super_held = self.super_held();
+        if let Some((_, ref mut input)) = self.tab_rename {
+            let outcome = apply_text_input_key(input, key, text, ctrl, alt, super_held);
+            if outcome != TextInputOutcome::Unhandled {
+                self.last_input = Instant::now();
+                self.cursor_blink_on = true;
+                self.request_redraw();
+            }
+        }
+    }
+
+    pub(crate) fn is_terminal_visible(&self) -> bool {
+        !self.palette.open
+            && !self.usage.open
+            && !self.monitor.open
+            && !self.commands.open
+            && !self.settings.open
+            && !self.docker.open
+    }
+
+    pub(crate) fn update_hovered_link(&mut self) {
+        let new_link = if self.cmd_or_ctrl() && self.is_terminal_visible() {
+            let (px, py) = self.cursor_pos;
+            self.pixel_to_cell(px, py).and_then(|(row, col)| {
+                let tab = self.tabs.get(self.active_tab)?;
+                let g = tab.grid.lock().ok()?;
+                let (s, e, url) = g.url_at(row, col)?;
+                Some((row, s, e, url))
+            })
+        } else {
+            None
+        };
+        if new_link != self.hovered_link {
+            let is_link = new_link.is_some();
+            self.hovered_link = new_link;
+            if let Some(ref win) = self.window {
+                win.set_cursor(if is_link {
+                    CursorIcon::Pointer
+                } else {
+                    CursorIcon::Default
+                });
+            }
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn open_url(&mut self, url: &str) {
+        #[cfg(target_os = "macos")]
+        let prog = "open";
+        #[cfg(not(target_os = "macos"))]
+        let prog = "xdg-open";
+
+        match Command::new(prog)
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                let short = if url.len() > 48 {
+                    format!("{}…", &url[..47])
+                } else {
+                    url.to_string()
+                };
+                self.show_toast(format!("Opened {short}"));
+            }
+            Err(e) => {
+                self.show_toast(format!("Failed to open link: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn accumulate_scroll_lines(
+        &mut self,
+        delta: MouseScrollDelta,
+        px_per_line: f64,
+        line_mult: f32,
+    ) -> isize {
+        match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                self.scroll_pixel_accum = 0.0;
+                (y * line_mult).round() as isize
+            }
+            MouseScrollDelta::PixelDelta(p) => {
+                // Reset accumulator on direction reversal so scroll feels immediate.
+                if (p.y > 0.0 && self.scroll_pixel_accum < 0.0)
+                    || (p.y < 0.0 && self.scroll_pixel_accum > 0.0)
+                {
+                    self.scroll_pixel_accum = 0.0;
+                }
+                self.scroll_pixel_accum += p.y;
+                let whole = (self.scroll_pixel_accum / px_per_line).trunc() as isize;
+                if whole != 0 {
+                    self.scroll_pixel_accum -= (whole as f64) * px_per_line;
+                }
+                whole
+            }
+        }
+    }
+
     pub(crate) fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
         if idx >= self.tabs.len() {
             return;
+        }
+        // Guard against accidentally closing a tab with a running foreground process.
+        let confirmed = self
+            .pending_close_tab
+            .is_some_and(|(pidx, t)| pidx == idx && t.elapsed() < Duration::from_secs(4));
+        if !confirmed && self.tabs[idx].has_foreground_child() {
+            self.pending_close_tab = Some((idx, Instant::now()));
+            self.show_toast("Process running — close again to confirm");
+            return;
+        }
+        self.pending_close_tab = None;
+        if self.tab_rename.as_ref().is_some_and(|(ridx, _)| *ridx == idx) {
+            self.tab_rename = None;
         }
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
@@ -207,6 +414,9 @@ impl TerminalApp {
         }
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
+        }
+        if self.search.open {
+            self.refresh_search(true);
         }
         self.request_redraw();
     }
@@ -475,18 +685,51 @@ impl TerminalApp {
             }
         }
 
+        // Sync bell flags: background tabs get a bell dot, active visible tab clears it.
+        let term_visible = !self.palette.open
+            && !self.usage.open
+            && !self.monitor.open
+            && !self.commands.open
+            && !self.settings.open
+            && !self.docker.open;
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if let Ok(mut g) = t.grid.lock() {
+                if g.bell_rung {
+                    g.bell_rung = false;
+                    if i != self.active_tab || !term_visible {
+                        t.has_bell = true;
+                    }
+                }
+            }
+            if i == self.active_tab && term_visible {
+                t.has_bell = false;
+            }
+        }
+
+        // Expire pending close confirmation after 4 seconds.
+        if let Some((_, since)) = self.pending_close_tab {
+            if since.elapsed() >= Duration::from_secs(4) {
+                self.pending_close_tab = None;
+            }
+        }
+        let pending_close_idx = self.pending_close_tab.map(|(i, _)| i);
+
         let summaries: Vec<TabSummary> = self
             .tabs
             .iter()
-            .map(|t| {
-                let title = t
-                    .grid
-                    .lock()
-                    .map(|g| g.title.clone())
-                    .unwrap_or_else(|_| "itsadri".to_string());
+            .enumerate()
+            .map(|(i, t)| {
+                let title = t.custom_title.clone().unwrap_or_else(|| {
+                    t.grid
+                        .lock()
+                        .map(|g| g.title.clone())
+                        .unwrap_or_else(|_| "itsadri".to_string())
+                });
                 TabSummary {
                     title,
                     exited: t.is_exited(),
+                    has_bell: t.has_bell,
+                    confirm_close: pending_close_idx == Some(i),
                 }
             })
             .collect();
@@ -625,6 +868,33 @@ impl TerminalApp {
         let docker_up = self.docker.manager.up_count();
         let docker_running = (docker_up > 0).then_some(docker_up);
         let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
+        let search_bar_view = if self.search.open {
+            Some(SearchBarView {
+                query: self.search.input.as_str(),
+                cursor: self.search.input.cursor(),
+                case_sensitive: self.search.case_sensitive,
+                total_matches: self.search.matches.len(),
+                current_match: self.search.current,
+                cursor_blink_on: cursor_on,
+            })
+        } else {
+            None
+        };
+        let search_matches: &[crate::terminal::grid::SearchMatch] = if self.search.open {
+            &self.search.matches
+        } else {
+            &[]
+        };
+        let active_match = if self.search.open && !self.search.matches.is_empty() {
+            Some(self.search.current)
+        } else {
+            None
+        };
+        let hovered_link_span = self.hovered_link.as_ref().map(|&(r, s, e, _)| (r, s, e));
+        let renaming_tab = self
+            .tab_rename
+            .as_ref()
+            .map(|(idx, inp)| (*idx, inp.as_str(), inp.cursor(), cursor_on));
 
         if let Ok(grid) = tab.grid.lock() {
             self.hit_zones = render_frame(
@@ -638,6 +908,11 @@ impl TerminalApp {
                 self.active_tab,
                 &grid,
                 selection,
+                search_matches,
+                active_match,
+                hovered_link_span,
+                search_bar_view.as_ref(),
+                renaming_tab,
                 cursor_on,
                 pal_view.as_ref(),
                 usage_view.as_ref(),
@@ -964,13 +1239,29 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             }
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
+                self.update_hovered_link();
+            }
+            WindowEvent::DroppedFile(path) => {
+                if self.is_terminal_visible() {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                        let escaped = shell_escape_path(&path);
+                        let mut payload = escaped;
+                        payload.push(' ');
+                        tab.write_bytes(payload.as_bytes());
+                        self.last_input = Instant::now();
+                        self.cursor_blink_on = true;
+                        self.request_redraw();
+                    }
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
                 }
                 let text = event.text.as_deref();
-                if self.palette.open {
+                if self.tab_rename.is_some() {
+                    self.handle_tab_rename_key(&event.logical_key, text);
+                } else if self.palette.open {
                     self.handle_palette_key(&event.logical_key, event.physical_key, text);
                 } else if self.settings.open {
                     self.handle_settings_key(&event.logical_key, event.physical_key, event_loop);
@@ -982,17 +1273,52 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     self.handle_monitor_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.usage.open {
                     self.handle_usage_key(&event.logical_key, event.physical_key, event_loop);
+                } else if self.search.open {
+                    self.handle_search_key(&event.logical_key, event.physical_key, text);
                 } else {
                     self.handle_terminal_key(&event.logical_key, event.physical_key, text, event_loop);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
+                if let Some((drag_idx, start_x, mut moved)) = self.dragging_tab {
+                    if !moved && (position.x - start_x).abs() > 8.0 {
+                        moved = true;
+                    }
+                    if moved {
+                        let mut swap_target = None;
+                        if drag_idx > 0 {
+                            if let Some(&(_, left_r, _)) = self.hit_zones.tabs.get(drag_idx - 1) {
+                                if position.x < (left_r.x + left_r.w / 2) as f64 {
+                                    swap_target = Some(drag_idx - 1);
+                                }
+                            }
+                        }
+                        if swap_target.is_none() && drag_idx + 1 < self.tabs.len() {
+                            if let Some(&(_, right_r, _)) = self.hit_zones.tabs.get(drag_idx + 1) {
+                                if position.x > (right_r.x + right_r.w / 2) as f64 {
+                                    swap_target = Some(drag_idx + 1);
+                                }
+                            }
+                        }
+                        if let Some(target) = swap_target {
+                            self.tabs.swap(drag_idx, target);
+                            self.active_tab = target;
+                            self.dragging_tab = Some((target, position.x, true));
+                            self.request_redraw();
+                        } else {
+                            self.dragging_tab = Some((drag_idx, start_x, moved));
+                        }
+                    } else {
+                        self.dragging_tab = Some((drag_idx, start_x, moved));
+                    }
+                }
                 let hovered = self.util_button_at(position.x, position.y);
                 if hovered != self.hovered_util {
                     self.hovered_util = hovered;
                     self.request_redraw();
                 }
+                self.update_hovered_link();
                 if self.selecting && !self.palette.open {
                     if let Some(cell) = self.pixel_to_cell(position.x, position.y) {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -1008,6 +1334,12 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 if self.hovered_util.take().is_some() {
                     self.request_redraw();
                 }
+                if self.hovered_link.take().is_some() {
+                    if let Some(ref win) = self.window {
+                        win.set_cursor(CursorIcon::Default);
+                    }
+                    self.request_redraw();
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let (px, py) = self.cursor_pos;
@@ -1016,6 +1348,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
+                        if self.tab_rename.is_some() {
+                            self.commit_tab_rename();
+                        }
                         if self.palette.open {
                             // Clicking outside palette dismisses it
                             self.palette.open = false;
@@ -1074,13 +1409,24 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     return;
                                 }
                                 if tab_rect.contains(px, py) {
-                                    self.active_tab = idx;
+                                    let now = Instant::now();
+                                    let is_double = self.tab_last_click.is_some_and(|(lidx, t)| {
+                                        lidx == idx && now.duration_since(t) < Duration::from_millis(380)
+                                    });
                                     self.usage.open = false;
                                     self.monitor.open = false;
                                     self.commands.open = false;
                                     self.docker.open = false;
                                     self.settings.close();
-                                    self.request_redraw();
+                                    self.select_tab(idx);
+                                    if is_double {
+                                        self.tab_last_click = None;
+                                        self.dragging_tab = None;
+                                        self.start_tab_rename(idx);
+                                    } else {
+                                        self.tab_last_click = Some((idx, now));
+                                        self.dragging_tab = Some((idx, px, false));
+                                    }
                                     return;
                                 }
                             }
@@ -1463,6 +1809,40 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             return;
                         }
 
+                        // Clicks inside floating scrollback search bar
+                        if self.search.open {
+                            if self.hit_zones.search_close_btn.is_some_and(|r| r.contains(px, py)) {
+                                self.search.close();
+                                self.request_redraw();
+                                return;
+                            }
+                            if self.hit_zones.search_prev_btn.is_some_and(|r| r.contains(px, py)) {
+                                self.search_step(false);
+                                return;
+                            }
+                            if self.hit_zones.search_next_btn.is_some_and(|r| r.contains(px, py)) {
+                                self.search_step(true);
+                                return;
+                            }
+                            if self.hit_zones.search_case_btn.is_some_and(|r| r.contains(px, py)) {
+                                self.search.case_sensitive = !self.search.case_sensitive;
+                                self.refresh_search(true);
+                                self.request_redraw();
+                                return;
+                            }
+                            if self.hit_zones.search_bar.is_some_and(|r| r.contains(px, py)) {
+                                return;
+                            }
+                        }
+
+                        // Cmd+Click (macOS) / Ctrl+Click (Linux) opens hovered URL or OSC 8 link
+                        if self.cmd_or_ctrl() {
+                            if let Some((_, _, _, url)) = self.hovered_link.clone() {
+                                self.open_url(&url);
+                                return;
+                            }
+                        }
+
                         // Terminal viewport selection (single, double = word, triple = line)
                         if let Some(cell) = self.pixel_to_cell(px, py) {
                             if self.last_click.elapsed() < Duration::from_millis(380) {
@@ -1505,6 +1885,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         }
                     }
                     (MouseButton::Left, ElementState::Released) => {
+                        self.dragging_tab = None;
                         let should_copy = self.selecting || self.selection_pending_copy;
                         self.selecting = false;
                         self.selection_pending_copy = false;
@@ -1682,17 +2063,20 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     }
                     return;
                 }
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * 3.0).round() as isize,
-                    MouseScrollDelta::PixelDelta(p) => (p.y / 14.0).round() as isize,
-                };
+                let lines = self.accumulate_scroll_lines(delta, 14.0, 3.0);
                 if lines != 0 {
-                    let tracking = self.tabs.get(self.active_tab).and_then(|tab| {
-                        tab.grid
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.mouse_tracking().then_some(g.mouse_sgr))
-                    });
+                    // Shift+wheel bypasses app mouse tracking to scroll local scrollback.
+                    let bypass_tracking = self.modifiers.shift_key();
+                    let tracking = if bypass_tracking {
+                        None
+                    } else {
+                        self.tabs.get(self.active_tab).and_then(|tab| {
+                            tab.grid
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.mouse_tracking().then_some(g.mouse_sgr))
+                        })
+                    };
                     if let Some(sgr) = tracking {
                         let (row, col) = self
                             .pixel_to_cell(self.cursor_pos.0, self.cursor_pos.1)
@@ -1736,6 +2120,51 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
 }
 
 
+pub(crate) fn shell_escape_path(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy();
+    let needs_quotes = s.is_empty()
+        || s.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '\'' | '"'
+                        | '\\'
+                        | '$'
+                        | '`'
+                        | '!'
+                        | '&'
+                        | '|'
+                        | ';'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '#'
+                        | '~'
+                )
+        });
+    if !needs_quotes {
+        return s.into_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 pub fn run_gui(opts: AppOptions) -> Result<(), String> {
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
@@ -1745,4 +2174,23 @@ pub fn run_gui(opts: AppOptions) -> Result<(), String> {
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("run_app error: {e}"))
+}
+
+#[cfg(test)]
+mod path_escape_tests {
+    use super::shell_escape_path;
+    use std::path::Path;
+
+    #[test]
+    fn escapes_spaces_and_quotes() {
+        assert_eq!(shell_escape_path(Path::new("/tmp/foo.txt")), "/tmp/foo.txt");
+        assert_eq!(
+            shell_escape_path(Path::new("/tmp/my file.txt")),
+            "'/tmp/my file.txt'"
+        );
+        assert_eq!(
+            shell_escape_path(Path::new("/tmp/it's here")),
+            "'/tmp/it'\\''s here'"
+        );
+    }
 }

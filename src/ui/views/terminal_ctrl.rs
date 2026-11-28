@@ -93,6 +93,24 @@ impl TerminalApp {
         let Some(text) = self.get_clipboard_text() else {
             return;
         };
+        if let Some((_, ref mut input)) = self.tab_rename {
+            let clean = text.replace(['\r', '\n'], " ");
+            input.insert_filtered(&clean);
+            self.last_input = Instant::now();
+            self.cursor_blink_on = true;
+            self.request_redraw();
+            return;
+        }
+        if self.search.open {
+            let clean = text.replace(['\r', '\n'], " ");
+            if self.search.input.insert_filtered(&clean) {
+                self.refresh_search(true);
+            }
+            self.last_input = Instant::now();
+            self.cursor_blink_on = true;
+            self.request_redraw();
+            return;
+        }
         if self.palette.open {
             let clean = text.replace(['\r', '\n'], " ");
             self.palette.query.push_str(&clean);
@@ -239,6 +257,10 @@ impl TerminalApp {
                         self.paste_clipboard();
                         return;
                     }
+                    "f" if cfg!(target_os = "macos") => {
+                        self.open_search();
+                        return;
+                    }
                     _ => {}
                 }
             }
@@ -260,6 +282,14 @@ impl TerminalApp {
             }
             if let Key::Character(c) = key {
                 match c.to_ascii_lowercase().as_str() {
+                    "f" => {
+                        self.open_search();
+                        return;
+                    }
+                    "e" => {
+                        self.start_tab_rename(self.active_tab);
+                        return;
+                    }
                     "r" => {
                         self.reload_config();
                         return;
@@ -284,16 +314,16 @@ impl TerminalApp {
         // Ctrl+Tab / Ctrl+Shift+Tab -> switch tabs
         if ctrl && matches!(key, Key::Named(NamedKey::Tab)) {
             if self.tabs.len() > 1 {
-                if shift {
-                    self.active_tab = if self.active_tab == 0 {
+                let next = if shift {
+                    if self.active_tab == 0 {
                         self.tabs.len() - 1
                     } else {
                         self.active_tab - 1
-                    };
+                    }
                 } else {
-                    self.active_tab = (self.active_tab + 1) % self.tabs.len();
-                }
-                self.request_redraw();
+                    (self.active_tab + 1) % self.tabs.len()
+                };
+                self.select_tab(next);
             }
             return;
         }
@@ -303,8 +333,7 @@ impl TerminalApp {
             if let Key::Character(c) = key {
                 if let Some(d) = c.chars().next().and_then(|ch| ch.to_digit(10)) {
                     if d >= 1 && (d as usize) <= self.tabs.len() {
-                        self.active_tab = (d as usize) - 1;
-                        self.request_redraw();
+                        self.select_tab((d as usize) - 1);
                         return;
                     }
                 }

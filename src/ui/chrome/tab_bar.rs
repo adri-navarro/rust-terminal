@@ -152,6 +152,11 @@ pub struct TabBarHitZones {
     pub docker_containers_area: Option<Rect>,
     pub docker_dirs_area: Option<Rect>,
     pub docker_container_page_rows: usize,
+    pub search_bar: Option<Rect>,
+    pub search_prev_btn: Option<Rect>,
+    pub search_next_btn: Option<Rect>,
+    pub search_case_btn: Option<Rect>,
+    pub search_close_btn: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +236,11 @@ impl TabBarHitZones {
             docker_containers_area: None,
             docker_dirs_area: None,
             docker_container_page_rows: 8,
+            search_bar: None,
+            search_prev_btn: None,
+            search_next_btn: None,
+            search_case_btn: None,
+            search_close_btn: None,
         }
     }
 }
@@ -271,7 +281,6 @@ pub(crate) fn render_util_tooltip(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tab_bar(
     canvas: &mut Canvas<'_>,
     width: usize,
@@ -286,6 +295,7 @@ pub(crate) fn render_tab_bar(
     docker_active: bool,
     active_commands_count: usize,
     docker_running: Option<usize>,
+    renaming_tab: Option<(usize, &str, usize, bool)>,
 ) -> TabBarHitZones {
     let mut zones = TabBarHitZones::empty();
     let h = top_reserved_shown() as i32;
@@ -381,7 +391,11 @@ pub(crate) fn render_tab_bar(
             h: 34,
         };
 
-        if is_active {
+        let is_renaming = renaming_tab.is_some_and(|(ridx, _, _, _)| ridx == idx);
+        if is_renaming {
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7, theme.bg, 255);
+            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7, theme.accent, 255);
+        } else if is_active {
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7, theme.bg, 255);
             canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7, theme.border, 190);
             // Sleek bottom accent indicator inside active tab
@@ -390,7 +404,7 @@ pub(crate) fn render_tab_bar(
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 7, theme.surface_alt, 110);
         }
 
-        // Index pill
+        // Index pill (or bell activity dot on background tabs)
         let num = format!("{}", idx + 1);
         let num_color = if is_active { theme.accent } else { theme.fg_muted };
         canvas.draw_text_clipped(
@@ -404,38 +418,76 @@ pub(crate) fn render_tab_bar(
             num_color,
         );
 
-        // Title
-        let title_color = if tab.exited {
-            theme.danger
-        } else if is_active {
-            theme.fg
-        } else {
-            theme.fg_muted
-        };
-        let label = if tab.title.is_empty() {
-            "itsadri"
-        } else {
-            &tab.title
-        };
         let close_rect = Rect {
             x: rect.x + rect.w - 26,
             y: rect.y + 6,
             w: 22,
             h: 22,
         };
-        canvas.draw_text_clipped(
-            font,
-            label,
-            if is_active { FontStyle::Bold } else { FontStyle::Regular },
-            ui_size,
-            rect.x + 28,
-            baseline,
-            close_rect.x - 4,
-            title_color,
-        );
 
-        // Subtle close button (×)
+        if let Some((_, edit_text, edit_cursor, blink_on)) =
+            renaming_tab.filter(|(ridx, _, _, _)| *ridx == idx)
+        {
+            let tx = rect.x + 28;
+            let max_x = close_rect.x - 4;
+            canvas.draw_text_clipped(
+                font,
+                edit_text,
+                FontStyle::Regular,
+                ui_size,
+                tx,
+                baseline,
+                max_x,
+                theme.fg,
+            );
+            if blink_on {
+                let prefix = &edit_text[..edit_cursor.min(edit_text.len())];
+                let cx = (tx + font.measure_text(prefix, ui_size)).min(max_x - 2);
+                canvas.fill_rect(cx, rect.y + 7, 2, 20, theme.cursor);
+            }
+        } else {
+            let mut title_x = rect.x + 28;
+            if !is_active && tab.has_bell {
+                canvas.fill_rounded_rect(title_x, rect.y + 13, 7, 7, 3, theme.warning, 255);
+                title_x += 12;
+            }
+            let title_color = if tab.exited {
+                theme.danger
+            } else if is_active {
+                theme.fg
+            } else {
+                theme.fg_muted
+            };
+            let label = if tab.title.is_empty() {
+                "itsadri"
+            } else {
+                &tab.title
+            };
+            canvas.draw_text_clipped(
+                font,
+                label,
+                if is_active { FontStyle::Bold } else { FontStyle::Regular },
+                ui_size,
+                title_x,
+                baseline,
+                close_rect.x - 4,
+                title_color,
+            );
+        }
+
+        // Subtle close button (×), highlighted in danger color when awaiting close confirmation
         if tabs.len() > 1 || is_active {
+            if tab.confirm_close {
+                canvas.fill_rounded_rect(
+                    close_rect.x,
+                    close_rect.y,
+                    close_rect.w,
+                    close_rect.h,
+                    5,
+                    theme.danger,
+                    220,
+                );
+            }
             canvas.draw_text_clipped(
                 font,
                 "×",
@@ -444,7 +496,7 @@ pub(crate) fn render_tab_bar(
                 close_rect.x + 4,
                 baseline,
                 close_rect.x + close_rect.w,
-                theme.fg_muted,
+                if tab.confirm_close { theme.bg } else { theme.fg_muted },
             );
         }
 
