@@ -13,6 +13,22 @@ pub const AGENT_SIDEBAR_MIN_W: usize = 200;
 pub const AGENT_SIDEBAR_MAX_W: usize = 520;
 const MIN_TERMINAL_W: usize = 260;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentContextAction {
+    GoToTab,
+    OpenFolder,
+    CopyPath,
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentContextMenu {
+    pub pid: u32,
+    pub x: i32,
+    pub y: i32,
+    pub hovered_item: Option<usize>,
+}
+
 pub struct AgentsSidebarState {
     pub entries: Vec<AgentEntry>,
     pub filter: AgentFilter,
@@ -20,6 +36,7 @@ pub struct AgentsSidebarState {
     pub scanning: bool,
     pub last_scan: Option<Instant>,
     pub stopping_pids: HashSet<u32>,
+    pub context_menu: Option<AgentContextMenu>,
 }
 
 impl AgentsSidebarState {
@@ -31,6 +48,7 @@ impl AgentsSidebarState {
             scanning: false,
             last_scan: None,
             stopping_pids: HashSet::new(),
+            context_menu: None,
         }
     }
 
@@ -80,6 +98,7 @@ pub struct AgentsSidebarView<'a> {
     pub scanning: bool,
     pub stopping_pids: &'a HashSet<u32>,
     pub resize_highlight: bool,
+    pub context_menu: Option<&'a AgentContextMenu>,
 }
 
 fn truncate_left_to_width(font: &mut FontEngine, text: &str, px_size: f32, max_w: i32) -> String {
@@ -297,53 +316,9 @@ pub(crate) fn render_agents_sidebar(
         hit_zones.agents_filter_btns.push((*filter, rect));
     }
 
-    // Optional bulk action button to stop all waiting agents
-    let list_top = if waiting_count > 0 && view.filter != AgentFilter::Working {
-        let bulk_y = tabs_y + tabs_h + 8;
-        let bulk_h = 24i32;
-        let bulk_rect = Rect {
-            x: pad,
-            y: bulk_y,
-            w: inner_w,
-            h: bulk_h,
-        };
-        let all_waiting_stopping = view
-            .entries
-            .iter()
-            .filter(|e| e.status == AgentStatus::Waiting)
-            .all(|e| view.stopping_pids.contains(&e.pid));
-        let (fill, stroke, text_col) = if all_waiting_stopping {
-            (theme.surface_alt, theme.border, theme.fg_muted)
-        } else {
-            (theme.danger.dim(theme.bg), theme.danger, theme.danger)
-        };
-        canvas.fill_rounded_rect(bulk_rect.x, bulk_rect.y, bulk_rect.w, bulk_rect.h, 6, fill, 225);
-        canvas.stroke_rounded_rect(bulk_rect.x, bulk_rect.y, bulk_rect.w, bulk_rect.h, 6, stroke, 180);
-        let bulk_label = if all_waiting_stopping {
-            "Stopping waiting…".to_string()
-        } else {
-            format!("■ Stop waiting ({waiting_count})")
-        };
-        let bsz = 11.5f32;
-        let btw = font.measure_text(&bulk_label, bsz);
-        let btx = bulk_rect.x + ((bulk_rect.w - btw) / 2).max(4);
-        canvas.draw_text_clipped(
-            font,
-            &bulk_label,
-            FontStyle::Bold,
-            bsz,
-            btx,
-            bulk_rect.y + 16,
-            bulk_rect.x + bulk_rect.w - 4,
-            text_col,
-        );
-        hit_zones.agents_stop_all_waiting_btn = Some(bulk_rect);
-        bulk_y + bulk_h + 10
-    } else {
-        tabs_y + tabs_h + 10
-    };
+    let list_top = tabs_y + tabs_h + 10;
 
-    // Divider below filter/action bar
+    // Divider below filter bar
     canvas.fill_rect(pad, list_top - 4, inner_w, 1, theme.border);
 
     // ── Filtered Agent Cards ─────────────────────────────────────────────────
@@ -416,9 +391,17 @@ pub(crate) fn render_agents_sidebar(
             entry.source,
             AgentSource::Tab { tab_index, .. } if tab_index == view.active_tab
         );
-        let status_color = match entry.status {
-            AgentStatus::Waiting => theme.warning,
-            AgentStatus::Working => theme.success,
+        let is_menu_target = view
+            .context_menu
+            .is_some_and(|m| m.pid == entry.pid);
+        let is_stopping = view.stopping_pids.contains(&entry.pid);
+        let status_color = if is_stopping {
+            theme.fg_muted
+        } else {
+            match entry.status {
+                AgentStatus::Waiting => theme.warning,
+                AgentStatus::Working => theme.success,
+            }
         };
 
         let card_bg = if is_active_tab {
@@ -426,7 +409,7 @@ pub(crate) fn render_agents_sidebar(
         } else {
             theme.surface_alt
         };
-        let card_border = if is_active_tab {
+        let card_border = if is_active_tab || is_menu_target {
             theme.accent
         } else {
             theme.border
@@ -440,14 +423,23 @@ pub(crate) fn render_agents_sidebar(
         let icon_cy = card.y + 16;
         canvas.draw_agent_icon(entry.kind, icon_cx, icon_cy, theme);
 
-        let status_label = entry.status.label();
+        let status_label = if is_stopping {
+            "Stopping…"
+        } else {
+            entry.status.label()
+        };
         let pill_sz = 10.5f32;
         let pill_tw = font.measure_text(status_label, pill_sz);
         let pill_w = pill_tw + 12;
         let pill_h = 17i32;
         let pill_x = card.x + card.w - pill_w - 8;
         let pill_y = card.y + 8;
-        canvas.fill_rounded_rect(pill_x, pill_y, pill_w, pill_h, 8, status_color.dim(theme.bg), 230);
+        let pill_bg = if is_stopping {
+            theme.surface
+        } else {
+            status_color.dim(theme.bg)
+        };
+        canvas.fill_rounded_rect(pill_x, pill_y, pill_w, pill_h, 8, pill_bg, 230);
         canvas.draw_text_clipped(
             font,
             status_label,
@@ -485,45 +477,7 @@ pub(crate) fn render_agents_sidebar(
             theme.info,
         );
 
-        // Row 3: Source metadata (Tab # or External PID) + Stop button for Waiting agents
-        let meta_max_x = if entry.status == AgentStatus::Waiting {
-            let is_stopping = view.stopping_pids.contains(&entry.pid);
-            let stop_label = if is_stopping { "Stopping…" } else { "■ Stop" };
-            let stop_sz = 10.5f32;
-            let stop_tw = font.measure_text(stop_label, stop_sz);
-            let stop_w = stop_tw + 12;
-            let stop_h = 17i32;
-            let stop_x = card.x + card.w - stop_w - 8;
-            let stop_y = card.y + card.h - stop_h - 4;
-            let stop_rect = Rect {
-                x: stop_x,
-                y: stop_y,
-                w: stop_w,
-                h: stop_h,
-            };
-            let (s_fill, s_stroke, s_text) = if is_stopping {
-                (theme.surface, theme.border, theme.fg_muted)
-            } else {
-                (theme.danger.dim(theme.bg), theme.danger, theme.danger)
-            };
-            canvas.fill_rounded_rect(stop_rect.x, stop_rect.y, stop_rect.w, stop_rect.h, 5, s_fill, 230);
-            canvas.stroke_rounded_rect(stop_rect.x, stop_rect.y, stop_rect.w, stop_rect.h, 5, s_stroke, 180);
-            canvas.draw_text_clipped(
-                font,
-                stop_label,
-                FontStyle::Bold,
-                stop_sz,
-                stop_rect.x + 6,
-                stop_rect.y + 12,
-                stop_rect.x + stop_rect.w - 4,
-                s_text,
-            );
-            hit_zones.agents_stop_btns.push((entry_idx, stop_rect));
-            stop_x - 6
-        } else {
-            card.x + card.w - 8
-        };
-
+        // Row 3: Source metadata (Tab # or External PID)
         let meta = match &entry.source {
             AgentSource::Tab { tab_index, .. } => format!("Tab {}", tab_index + 1),
             AgentSource::External => format!("External · PID {}", entry.pid),
@@ -535,7 +489,7 @@ pub(crate) fn render_agents_sidebar(
             10.5,
             card.x + 10,
             card.y + 54,
-            meta_max_x,
+            card.x + card.w - 8,
             theme.fg_muted,
         );
 
@@ -554,6 +508,164 @@ pub(crate) fn render_agents_sidebar(
         let frac = (start_idx as f32 / max_scroll as f32).clamp(0.0, 1.0);
         let thumb_y = list_top + ((track_h - thumb_h) as f32 * frac).round() as i32;
         canvas.fill_rounded_rect(sb_w - 5, thumb_y, 3, thumb_h, 2, theme.border, 200);
+    }
+}
+
+/// Renders the floating right-click context menu for an agent card above all chrome.
+pub(crate) fn render_agent_context_menu(
+    canvas: &mut Canvas<'_>,
+    width: usize,
+    height: usize,
+    theme: &Theme,
+    font: &mut FontEngine,
+    view: &AgentsSidebarView<'_>,
+    hit_zones: &mut TabBarHitZones,
+) {
+    let Some(menu) = view.context_menu else {
+        return;
+    };
+    let Some(entry) = view.entries.iter().find(|e| e.pid == menu.pid) else {
+        return;
+    };
+
+    enum MenuRow<'a> {
+        Item {
+            label: &'a str,
+            action: AgentContextAction,
+            enabled: bool,
+            danger: bool,
+        },
+        Separator,
+    }
+
+    let mut rows: Vec<MenuRow<'_>> = Vec::new();
+    if matches!(entry.source, AgentSource::Tab { .. }) {
+        rows.push(MenuRow::Item {
+            label: "Go to tab",
+            action: AgentContextAction::GoToTab,
+            enabled: true,
+            danger: false,
+        });
+    }
+    if !entry.cwd.is_empty() {
+        rows.push(MenuRow::Item {
+            label: "Open folder",
+            action: AgentContextAction::OpenFolder,
+            enabled: true,
+            danger: false,
+        });
+        rows.push(MenuRow::Item {
+            label: "Copy path",
+            action: AgentContextAction::CopyPath,
+            enabled: true,
+            danger: false,
+        });
+    }
+    if !rows.is_empty() {
+        rows.push(MenuRow::Separator);
+    }
+    let is_stopping = view.stopping_pids.contains(&entry.pid);
+    rows.push(MenuRow::Item {
+        label: if is_stopping { "Stopping…" } else { "Stop agent" },
+        action: AgentContextAction::Stop,
+        enabled: !is_stopping,
+        danger: !is_stopping,
+    });
+
+    let pad_x = 5i32;
+    let pad_y = 5i32;
+    let item_h = 28i32;
+    let sep_h = 9i32;
+    let menu_w = 172i32;
+    let content_h: i32 = rows
+        .iter()
+        .map(|r| match r {
+            MenuRow::Item { .. } => item_h,
+            MenuRow::Separator => sep_h,
+        })
+        .sum();
+    let menu_h = pad_y * 2 + content_h;
+
+    let max_x = (width as i32 - menu_w - 6).max(6);
+    let max_y = (height as i32 - menu_h - 6).max(6);
+    let mx = menu.x.clamp(6, max_x);
+    let my = menu.y.clamp(6, max_y);
+
+    let menu_rect = Rect {
+        x: mx,
+        y: my,
+        w: menu_w,
+        h: menu_h,
+    };
+
+    // Subtle elevation shadow + surface card
+    canvas.fill_rounded_rect(mx + 2, my + 4, menu_w, menu_h, 8, theme.bg, 150);
+    canvas.fill_rounded_rect(mx, my, menu_w, menu_h, 8, theme.surface, 250);
+    canvas.stroke_rounded_rect(mx, my, menu_w, menu_h, 8, theme.border, 220);
+
+    hit_zones.agents_context_menu_rect = Some(menu_rect);
+
+    let mut cy = my + pad_y;
+    let mut item_idx = 0usize;
+    for row in rows {
+        match row {
+            MenuRow::Separator => {
+                canvas.fill_rect(mx + pad_x + 4, cy + sep_h / 2, menu_w - (pad_x + 4) * 2, 1, theme.border);
+                cy += sep_h;
+            }
+            MenuRow::Item {
+                label,
+                action,
+                enabled,
+                danger,
+            } => {
+                let item_rect = Rect {
+                    x: mx + pad_x,
+                    y: cy,
+                    w: menu_w - pad_x * 2,
+                    h: item_h,
+                };
+                let hovered = enabled && menu.hovered_item == Some(item_idx);
+                if hovered {
+                    let hover_bg = if danger {
+                        theme.danger.dim(theme.bg)
+                    } else {
+                        theme.surface_alt
+                    };
+                    canvas.fill_rounded_rect(
+                        item_rect.x,
+                        item_rect.y,
+                        item_rect.w,
+                        item_rect.h,
+                        5,
+                        hover_bg,
+                        235,
+                    );
+                }
+                let text_col = if !enabled {
+                    theme.fg_muted
+                } else if danger {
+                    theme.danger
+                } else {
+                    theme.fg
+                };
+                canvas.draw_text_clipped(
+                    font,
+                    label,
+                    FontStyle::Regular,
+                    12.5,
+                    item_rect.x + 10,
+                    item_rect.y + 18,
+                    item_rect.x + item_rect.w - 8,
+                    text_col,
+                );
+                hit_zones
+                    .agents_context_menu_items
+                    .push((action, enabled, item_rect));
+                item_idx += 1;
+                cy += item_h;
+            }
+        }
     }
 }
 
@@ -633,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn render_populates_stop_hit_zones_for_waiting_agents_only() {
+    fn context_menu_renders_actions_and_clamps_to_window() {
         let Ok(mut font) = FontEngine::new(None, 16.0, 1.25) else {
             return;
         };
@@ -661,6 +773,12 @@ mod tests {
             },
         ];
         let stopping = HashSet::new();
+        let menu_tab = AgentContextMenu {
+            pid: 102,
+            x: 1100,
+            y: 690,
+            hovered_item: Some(0),
+        };
         let view = AgentsSidebarView {
             entries: &entries,
             filter: AgentFilter::All,
@@ -669,34 +787,60 @@ mod tests {
             scanning: false,
             stopping_pids: &stopping,
             resize_highlight: false,
+            context_menu: Some(&menu_tab),
         };
         let mut buf = vec![0u32; 1120 * 700];
         let mut canvas = Canvas::new(&mut buf, 1120, 700);
         let mut hit_zones = TabBarHitZones::empty();
-        render_agents_sidebar(&mut canvas, 1120, 700, &cfg, &theme, &mut font, &view, &mut hit_zones);
+        render_agent_context_menu(&mut canvas, 1120, 700, &theme, &mut font, &view, &mut hit_zones);
 
-        assert!(hit_zones.agents_stop_all_waiting_btn.is_some());
-        assert_eq!(hit_zones.agents_stop_btns.len(), 1);
-        assert_eq!(hit_zones.agents_stop_btns[0].0, 0);
+        let rect = hit_zones.agents_context_menu_rect.expect("menu rect");
+        assert!(rect.x + rect.w <= 1120);
+        assert!(rect.y + rect.h <= 700);
+        let actions: Vec<(AgentContextAction, bool)> = hit_zones
+            .agents_context_menu_items
+            .iter()
+            .map(|(a, en, _)| (*a, *en))
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                (AgentContextAction::GoToTab, true),
+                (AgentContextAction::OpenFolder, true),
+                (AgentContextAction::CopyPath, true),
+                (AgentContextAction::Stop, true),
+            ]
+        );
 
-        // Switching to Working filter hides the bulk "Stop waiting" button and per-card Stop buttons.
-        let working_view = AgentsSidebarView {
-            filter: AgentFilter::Working,
+        // External agent has no GoToTab, and stopping agent disables Stop.
+        let mut stopping_ext = HashSet::new();
+        stopping_ext.insert(101);
+        let menu_ext = AgentContextMenu {
+            pid: 101,
+            x: 40,
+            y: 120,
+            hovered_item: None,
+        };
+        let ext_view = AgentsSidebarView {
+            stopping_pids: &stopping_ext,
+            context_menu: Some(&menu_ext),
             ..view
         };
-        let mut hit_zones_working = TabBarHitZones::empty();
-        render_agents_sidebar(
-            &mut canvas,
-            1120,
-            700,
-            &cfg,
-            &theme,
-            &mut font,
-            &working_view,
-            &mut hit_zones_working,
+        let mut hit_zones_ext = TabBarHitZones::empty();
+        render_agent_context_menu(&mut canvas, 1120, 700, &theme, &mut font, &ext_view, &mut hit_zones_ext);
+        let ext_actions: Vec<(AgentContextAction, bool)> = hit_zones_ext
+            .agents_context_menu_items
+            .iter()
+            .map(|(a, en, _)| (*a, *en))
+            .collect();
+        assert_eq!(
+            ext_actions,
+            vec![
+                (AgentContextAction::OpenFolder, true),
+                (AgentContextAction::CopyPath, true),
+                (AgentContextAction::Stop, false),
+            ]
         );
-        assert!(hit_zones_working.agents_stop_all_waiting_btn.is_none());
-        assert!(hit_zones_working.agents_stop_btns.is_empty());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::config::{Config, Theme};
 use crate::git::{GitFilter, GitSort};
 use crate::monitor::ProcessSort;
 use crate::ui::canvas::{Canvas, Rect};
+use crate::ui::chrome::agents_sidebar::AgentContextAction;
 use crate::ui::font::{FontEngine, FontStyle, icon};
 use crate::ui::renderer::{SettingsFontTarget, SettingsShortcutTarget, TabSummary};
 use crate::usage::TimeRange;
@@ -192,9 +193,9 @@ pub struct TabBarHitZones {
     pub agents_sidebar_resize_handle: Option<Rect>,
     pub agents_sidebar_close_btn: Option<Rect>,
     pub agents_filter_btns: Vec<(AgentFilter, Rect)>,
-    pub agents_stop_all_waiting_btn: Option<Rect>,
-    pub agents_stop_btns: Vec<(usize, Rect)>,
     pub agents_rows: Vec<(usize, Rect)>,
+    pub agents_context_menu_rect: Option<Rect>,
+    pub agents_context_menu_items: Vec<(AgentContextAction, bool, Rect)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -306,9 +307,9 @@ impl TabBarHitZones {
             agents_sidebar_resize_handle: None,
             agents_sidebar_close_btn: None,
             agents_filter_btns: Vec::new(),
-            agents_stop_all_waiting_btn: None,
-            agents_stop_btns: Vec::new(),
             agents_rows: Vec::new(),
+            agents_context_menu_rect: None,
+            agents_context_menu_items: Vec::new(),
         }
     }
 }

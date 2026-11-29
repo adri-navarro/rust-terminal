@@ -7,7 +7,7 @@ use crate::history::FuzzyMatch;
 use crate::monitor::{ProcessSort, SystemSnapshot};
 use crate::terminal::grid::{SearchMatch, TerminalGrid};
 use crate::ui::chrome::agents_sidebar::{
-    AgentsSidebarView, render_agents_sidebar, sidebar_reserved,
+    AgentsSidebarView, render_agent_context_menu, render_agents_sidebar, sidebar_reserved,
 };
 use crate::ui::chrome::status_bar::render_status_bar;
 use crate::ui::chrome::tab_bar::{render_tab_bar, render_util_tooltip};
@@ -309,6 +309,13 @@ pub fn render_frame(
             hovered_cwd_segment,
             hover_hint,
         );
+    }
+
+    // Floating agent card right-click context menu (above sidebar, terminal, and status bar)
+    if hit_zones.agents_sidebar_area.is_some() {
+        if let Some(av) = agents_sidebar {
+            render_agent_context_menu(&mut canvas, width, height, theme, font, av, &mut hit_zones);
+        }
     }
 
     // Floating fuzzy history palette

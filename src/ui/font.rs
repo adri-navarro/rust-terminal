@@ -876,7 +876,7 @@ mod linux_tests {
             .rasterize('M', FontStyle::Regular, 16.0)
             .metrics
             .advance_width;
-        let g = rasterize_fallback_glyph(&engine.regular, &engine.icons, icon::COMMANDS, 16.0);
+        let g = rasterize_fallback_glyph(&engine.regular, &engine.icons, icon::COMMANDS, 16.0, 1.0);
         let m = g.metrics;
         assert!(m.width > 0 && m.height > 0, "fallback rendered blank: {m:?}");
         assert!(m.xmin >= 0, "fallback spills left: {m:?}");

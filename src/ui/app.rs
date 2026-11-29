@@ -1,7 +1,7 @@
 //! Window lifecycle, `winit` event loop, and view routing.
 
 use crate::agents::{
-    AgentEntry, AgentSource, AgentStatus, TabProbeInput, scan_agents, shorten_cwd, stop_agent_pid,
+    AgentEntry, AgentSource, TabProbeInput, scan_agents, shorten_cwd, stop_agent_pid,
 };
 use crate::commands::{CommandEvent, expand_directory};
 use crate::config::{Config, Theme};
@@ -11,7 +11,8 @@ use crate::history::HistoryStore;
 use crate::terminal::TerminalTab;
 use crate::terminal::grid::ClickTarget;
 use crate::ui::chrome::agents_sidebar::{
-    AgentsSidebarState, AgentsSidebarView, clamp_sidebar_width,
+    AgentContextAction, AgentContextMenu, AgentsSidebarState, AgentsSidebarView,
+    clamp_sidebar_width,
 };
 use crate::ui::docker_view::{DockerFocus, DockerFormView, DockerViewState};
 use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
@@ -73,10 +74,6 @@ pub enum UserEvent {
         pid: u32,
         name: String,
         result: Result<(), String>,
-    },
-    WaitingAgentsStopped {
-        stopped_pids: Vec<u32>,
-        failed: Vec<(u32, String, String)>,
     },
 }
 
@@ -773,6 +770,7 @@ impl TerminalApp {
     }
 
     pub(crate) fn toggle_agents_sidebar(&mut self) {
+        self.agents_sidebar.context_menu = None;
         self.cfg.show_agents_sidebar = !self.cfg.show_agents_sidebar;
         let _ = self.cfg.save();
         if self.cfg.show_agents_sidebar {
@@ -848,54 +846,40 @@ impl TerminalApp {
         });
     }
 
-    pub(crate) fn stop_all_waiting_agents(&mut self) {
-        let targets: Vec<(u32, String)> = self
+    pub(crate) fn execute_agent_context_action(&mut self, pid: u32, action: AgentContextAction) {
+        let Some(entry) = self
             .agents_sidebar
             .entries
             .iter()
-            .filter(|e| {
-                e.status == AgentStatus::Waiting
-                    && !self.agents_sidebar.stopping_pids.contains(&e.pid)
-            })
-            .map(|e| (e.pid, e.name.clone()))
-            .collect();
-        if targets.is_empty() {
+            .find(|e| e.pid == pid)
+            .cloned()
+        else {
             return;
-        }
-        for (pid, _) in &targets {
-            self.agents_sidebar.stopping_pids.insert(*pid);
-        }
-        let count = targets.len();
-        self.show_toast(format!(
-            "Stopping {count} waiting agent{}…",
-            if count == 1 { "" } else { "s" }
-        ));
-        self.request_redraw();
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let mut stopped_pids = Vec::new();
-            let mut failed = Vec::new();
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = targets
-                    .into_iter()
-                    .map(|(pid, name)| {
-                        scope.spawn(move || (pid, name, stop_agent_pid(pid)))
-                    })
-                    .collect();
-                for h in handles {
-                    if let Ok((pid, name, res)) = h.join() {
-                        match res {
-                            Ok(()) => stopped_pids.push(pid),
-                            Err(e) => failed.push((pid, name, e)),
+        };
+        match action {
+            AgentContextAction::GoToTab => {
+                if let AgentSource::Tab { tab_index, .. } = entry.source {
+                    self.select_tab(tab_index);
+                }
+            }
+            AgentContextAction::OpenFolder => {
+                if !entry.cwd.is_empty() {
+                    self.open_path(std::path::Path::new(&entry.cwd));
+                }
+            }
+            AgentContextAction::CopyPath => {
+                if !entry.cwd.is_empty() {
+                    if let Some(ref mut cb) = self.clipboard {
+                        if cb.set_text(entry.cwd.clone()).is_ok() {
+                            self.show_toast("Copied agent path");
                         }
                     }
                 }
-            });
-            let _ = proxy.send_event(UserEvent::WaitingAgentsStopped {
-                stopped_pids,
-                failed,
-            });
-        });
+            }
+            AgentContextAction::Stop => {
+                self.stop_agent(entry);
+            }
+        }
     }
 
 
@@ -1246,6 +1230,7 @@ impl TerminalApp {
                 scanning: self.agents_sidebar.scanning,
                 stopping_pids: &self.agents_sidebar.stopping_pids,
                 resize_highlight: self.resizing_agents_sidebar || self.hovered_agents_resize,
+                context_menu: self.agents_sidebar.context_menu.as_ref(),
             })
         } else {
             None
@@ -1576,6 +1561,11 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 self.agents_sidebar
                     .stopping_pids
                     .retain(|pid| entries.iter().any(|e| e.pid == *pid));
+                if let Some(ref menu) = self.agents_sidebar.context_menu {
+                    if !entries.iter().any(|e| e.pid == menu.pid) {
+                        self.agents_sidebar.context_menu = None;
+                    }
+                }
                 self.agents_sidebar.entries = entries;
                 self.agents_sidebar.clamp_scroll();
                 self.request_redraw();
@@ -1585,45 +1575,20 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 match result {
                     Ok(()) => {
                         self.agents_sidebar.entries.retain(|e| e.pid != pid);
+                        if self
+                            .agents_sidebar
+                            .context_menu
+                            .as_ref()
+                            .is_some_and(|m| m.pid == pid)
+                        {
+                            self.agents_sidebar.context_menu = None;
+                        }
                         self.agents_sidebar.clamp_scroll();
                         self.show_toast(format!("Stopped {name} (PID {pid})"));
                     }
                     Err(e) => {
                         self.show_toast(format!("Failed to stop {name}: {e}"));
                     }
-                }
-                self.agents_sidebar.last_scan = None;
-                self.trigger_agents_scan();
-                self.request_redraw();
-            }
-            UserEvent::WaitingAgentsStopped {
-                stopped_pids,
-                failed,
-            } => {
-                for pid in &stopped_pids {
-                    self.agents_sidebar.stopping_pids.remove(pid);
-                }
-                for (pid, _, _) in &failed {
-                    self.agents_sidebar.stopping_pids.remove(pid);
-                }
-                if !stopped_pids.is_empty() {
-                    self.agents_sidebar
-                        .entries
-                        .retain(|e| !stopped_pids.contains(&e.pid));
-                    self.agents_sidebar.clamp_scroll();
-                }
-                let stopped = stopped_pids.len();
-                if failed.is_empty() {
-                    self.show_toast(format!(
-                        "Stopped {stopped} waiting agent{}",
-                        if stopped == 1 { "" } else { "s" }
-                    ));
-                } else {
-                    self.show_toast(format!(
-                        "Stopped {stopped}, {} failed ({})",
-                        failed.len(),
-                        failed[0].2
-                    ));
                 }
                 self.agents_sidebar.last_scan = None;
                 self.trigger_agents_scan();
@@ -1770,6 +1735,13 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 if event.state != ElementState::Pressed {
                     return;
                 }
+                if self.agents_sidebar.context_menu.is_some()
+                    && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                {
+                    self.agents_sidebar.context_menu = None;
+                    self.request_redraw();
+                    return;
+                }
                 let text = event.text.as_deref();
                 if self.tab_rename.is_some() {
                     self.handle_tab_rename_key(&event.logical_key, text);
@@ -1795,6 +1767,28 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
+                if let Some(ref mut menu) = self.agents_sidebar.context_menu {
+                    let hovered = self
+                        .hit_zones
+                        .agents_context_menu_items
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, (_, enabled, r))| {
+                            (*enabled && r.contains(position.x, position.y)).then_some(i)
+                        });
+                    if hovered != menu.hovered_item {
+                        menu.hovered_item = hovered;
+                        if let Some(ref win) = self.window {
+                            win.set_cursor(if hovered.is_some() {
+                                CursorIcon::Pointer
+                            } else {
+                                CursorIcon::Default
+                            });
+                        }
+                        self.request_redraw();
+                    }
+                    return;
+                }
                 if self.resizing_agents_sidebar {
                     let desired = position.x.round().max(0.0) as usize;
                     let clamped = clamp_sidebar_width(desired, self.win_w);
@@ -1909,6 +1903,22 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
+                        if let Some(menu) = self.agents_sidebar.context_menu.take() {
+                            if let Some(ref win) = self.window {
+                                win.set_cursor(CursorIcon::Default);
+                            }
+                            let clicked = self
+                                .hit_zones
+                                .agents_context_menu_items
+                                .iter()
+                                .find(|(_, _, r)| r.contains(px, py))
+                                .map(|(action, enabled, _)| (*action, *enabled));
+                            if let Some((action, true)) = clicked {
+                                self.execute_agent_context_action(menu.pid, action);
+                            }
+                            self.request_redraw();
+                            return;
+                        }
                         if self.tab_rename.is_some() {
                             self.commit_tab_rename();
                         }
@@ -2427,25 +2437,6 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     return;
                                 }
                             }
-                            if self
-                                .hit_zones
-                                .agents_stop_all_waiting_btn
-                                .is_some_and(|r| r.contains(px, py))
-                            {
-                                self.stop_all_waiting_agents();
-                                return;
-                            }
-                            let stop_btns = self.hit_zones.agents_stop_btns.clone();
-                            for (entry_idx, r) in stop_btns {
-                                if r.contains(px, py) {
-                                    if let Some(entry) =
-                                        self.agents_sidebar.entries.get(entry_idx).cloned()
-                                    {
-                                        self.stop_agent(entry);
-                                    }
-                                    return;
-                                }
-                            }
                             let agent_rows = self.hit_zones.agents_rows.clone();
                             for (entry_idx, r) in agent_rows {
                                 if r.contains(px, py) {
@@ -2640,6 +2631,37 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             self.copy_selection();
                         }
                     }
+                    (MouseButton::Right, ElementState::Pressed) => {
+                        let overlay_open = self.palette.open
+                            || self.usage.open
+                            || self.monitor.open
+                            || self.commands.open
+                            || self.settings.open
+                            || self.docker.open
+                            || self.git.open;
+                        if self.cfg.show_agents_sidebar && !overlay_open {
+                            let hit_pid = self
+                                .hit_zones
+                                .agents_rows
+                                .iter()
+                                .find(|(_, r)| r.contains(px, py))
+                                .and_then(|(idx, _)| self.agents_sidebar.entries.get(*idx))
+                                .map(|e| e.pid);
+                            if let Some(pid) = hit_pid {
+                                self.agents_sidebar.context_menu = Some(AgentContextMenu {
+                                    pid,
+                                    x: px.round() as i32,
+                                    y: py.round() as i32,
+                                    hovered_item: None,
+                                });
+                                self.request_redraw();
+                                return;
+                            }
+                        }
+                        if self.agents_sidebar.context_menu.take().is_some() {
+                            self.request_redraw();
+                        }
+                    }
                     (MouseButton::Middle, ElementState::Pressed) => {
                         self.paste_clipboard();
                     }
@@ -2647,6 +2669,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if self.agents_sidebar.context_menu.take().is_some() {
+                    self.request_redraw();
+                }
                 if self.palette.open {
                     let lines = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y as isize,
