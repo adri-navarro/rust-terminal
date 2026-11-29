@@ -20,7 +20,7 @@ A lightweight, fast, modern terminal emulator in Rust for Linux and macOS with a
 
 ## Download Prebuilt Binary (No Rust Required)
 
-Prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, `aarch64`) are built automatically by GitHub Actions on every version tag (`v*`) and uploaded to the [GitHub Releases](https://github.com/adri-navarro/rust-terminal/releases) page (and as downloadable artifacts on every workflow run in the **Actions** tab).
+Prebuilt binaries for Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon, `aarch64`) are built automatically by GitHub Actions on every push to `main` (rolling `latest` release) and on version tags (`v*`), and uploaded to the [GitHub Releases](https://github.com/adri-navarro/rust-terminal/releases) page (as well as downloadable artifacts on every workflow run in the **Actions** tab).
 
 Quick install (Linux `x86_64`):
 
