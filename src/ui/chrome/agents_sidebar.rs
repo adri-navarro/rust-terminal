@@ -1,11 +1,11 @@
-//! Left collapsible Agents sidebar renderer (All | Waiting | Working).
+//! Left collapsible Agents sidebar renderer (All | Waiting | Done | Working).
 
 use crate::agents::{AgentEntry, AgentFilter, AgentSource, AgentStatus, shorten_cwd};
 use crate::config::{Config, Theme};
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::chrome::tab_bar::{STATUS_BAR_H, TabBarHitZones, top_reserved};
 use crate::ui::font::{FontEngine, FontStyle};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub const AGENT_SIDEBAR_W: usize = 264;
@@ -37,6 +37,9 @@ pub struct AgentsSidebarState {
     pub last_scan: Option<Instant>,
     pub stopping_pids: HashSet<u32>,
     pub context_menu: Option<AgentContextMenu>,
+    pub prev_statuses: HashMap<u32, AgentStatus>,
+    /// PIDs that transitioned `Working -> Done` while their tab wasn't focused.
+    pub unread_done_pids: HashSet<u32>,
 }
 
 impl AgentsSidebarState {
@@ -49,6 +52,63 @@ impl AgentsSidebarState {
             last_scan: None,
             stopping_pids: HashSet::new(),
             context_menu: None,
+            prev_statuses: HashMap::new(),
+            unread_done_pids: HashSet::new(),
+        }
+    }
+
+    /// Applies a fresh scan result, tracking `Working -> Done` transitions for unfocused tabs.
+    pub fn apply_scan(&mut self, entries: Vec<AgentEntry>, active_visible_tab: Option<usize>) {
+        self.scanning = false;
+        self.last_scan = Some(Instant::now());
+        self.stopping_pids
+            .retain(|pid| entries.iter().any(|e| e.pid == *pid));
+        if let Some(ref menu) = self.context_menu {
+            if !entries.iter().any(|e| e.pid == menu.pid) {
+                self.context_menu = None;
+            }
+        }
+
+        let mut next_prev = HashMap::with_capacity(entries.len());
+        for entry in &entries {
+            let is_focused_tab = active_visible_tab.is_some_and(|active_idx| {
+                matches!(
+                    entry.source,
+                    AgentSource::Tab { tab_index, .. } if tab_index == active_idx
+                )
+            });
+            match entry.status {
+                AgentStatus::Done => {
+                    if !is_focused_tab
+                        && self.prev_statuses.get(&entry.pid) == Some(&AgentStatus::Working)
+                    {
+                        self.unread_done_pids.insert(entry.pid);
+                    } else if is_focused_tab {
+                        self.unread_done_pids.remove(&entry.pid);
+                    }
+                }
+                AgentStatus::Working | AgentStatus::Waiting => {
+                    self.unread_done_pids.remove(&entry.pid);
+                }
+            }
+            next_prev.insert(entry.pid, entry.status);
+        }
+        self.unread_done_pids
+            .retain(|pid| next_prev.contains_key(pid));
+        self.prev_statuses = next_prev;
+        self.entries = entries;
+        self.clamp_scroll();
+    }
+
+    /// Clears unread "just finished" markers for any agent running in `tab_index`.
+    pub fn mark_tab_seen(&mut self, tab_index: usize) {
+        for entry in &self.entries {
+            if matches!(
+                entry.source,
+                AgentSource::Tab { tab_index: idx, .. } if idx == tab_index
+            ) {
+                self.unread_done_pids.remove(&entry.pid);
+            }
         }
     }
 
@@ -97,6 +157,7 @@ pub struct AgentsSidebarView<'a> {
     pub active_tab: usize,
     pub scanning: bool,
     pub stopping_pids: &'a HashSet<u32>,
+    pub unread_done_pids: &'a HashSet<u32>,
     pub resize_highlight: bool,
     pub context_menu: Option<&'a AgentContextMenu>,
 }
@@ -180,6 +241,11 @@ pub(crate) fn render_agents_sidebar(
         .iter()
         .filter(|e| e.status == AgentStatus::Waiting)
         .count();
+    let done_count = view
+        .entries
+        .iter()
+        .filter(|e| e.status == AgentStatus::Done)
+        .count();
     let working_count = view
         .entries
         .iter()
@@ -243,7 +309,7 @@ pub(crate) fn render_agents_sidebar(
     );
     hit_zones.agents_sidebar_close_btn = Some(close_rect);
 
-    // ── Segmented Filter Tabs: All | Waiting | Working ───────────────────────
+    // ── Segmented Filter Tabs: All | Waiting | Done | Working ────────────────
     let tabs_y = header_y + header_h + 8;
     let tabs_h = 28i32;
     canvas.fill_rounded_rect(pad, tabs_y, inner_w, tabs_h, 7, theme.bg, 255);
@@ -251,12 +317,13 @@ pub(crate) fn render_agents_sidebar(
 
     let seg_pad = 3i32;
     let seg_gap = 2i32;
-    let seg_w = (inner_w - seg_pad * 2 - seg_gap * 2) / 3;
+    let seg_count = AgentFilter::ALL.len() as i32;
+    let seg_w = (inner_w - seg_pad * 2 - seg_gap * (seg_count - 1)) / seg_count;
     let seg_h = tabs_h - seg_pad * 2;
 
     for (i, filter) in AgentFilter::ALL.iter().enumerate() {
         let sx = pad + seg_pad + (i as i32) * (seg_w + seg_gap);
-        let sw = if i == 2 {
+        let sw = if i + 1 == AgentFilter::ALL.len() {
             (pad + inner_w - seg_pad) - sx
         } else {
             seg_w
@@ -271,6 +338,7 @@ pub(crate) fn render_agents_sidebar(
         let count = match filter {
             AgentFilter::All => total_count,
             AgentFilter::Waiting => waiting_count,
+            AgentFilter::Done => done_count,
             AgentFilter::Working => working_count,
         };
 
@@ -278,6 +346,7 @@ pub(crate) fn render_agents_sidebar(
             let pill_bg = match filter {
                 AgentFilter::All => theme.surface_alt,
                 AgentFilter::Waiting => theme.warning.dim(theme.bg),
+                AgentFilter::Done => theme.info.dim(theme.bg),
                 AgentFilter::Working => theme.success.dim(theme.bg),
             };
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5, pill_bg, 235);
@@ -292,15 +361,18 @@ pub(crate) fn render_agents_sidebar(
             match filter {
                 AgentFilter::All => theme.fg,
                 AgentFilter::Waiting => theme.warning,
+                AgentFilter::Done => theme.info,
                 AgentFilter::Working => theme.success,
             }
         } else if *filter == AgentFilter::Waiting && waiting_count > 0 {
             theme.warning
+        } else if *filter == AgentFilter::Done && !view.unread_done_pids.is_empty() {
+            theme.info
         } else {
             theme.fg_muted
         };
 
-        let sz = 11.5f32;
+        let sz = 10.5f32;
         let tw = font.measure_text(&label, sz);
         let tx = rect.x + ((rect.w - tw) / 2).max(2);
         canvas.draw_text_clipped(
@@ -340,6 +412,7 @@ pub(crate) fn render_agents_sidebar(
                 }
             }
             AgentFilter::Waiting => "No agents waiting",
+            AgentFilter::Done => "No agents done",
             AgentFilter::Working => "No agents working",
         };
         let em_w = font.measure_text(empty_msg, 12.5);
@@ -395,11 +468,14 @@ pub(crate) fn render_agents_sidebar(
             .context_menu
             .is_some_and(|m| m.pid == entry.pid);
         let is_stopping = view.stopping_pids.contains(&entry.pid);
+        let is_unread_done =
+            entry.status == AgentStatus::Done && view.unread_done_pids.contains(&entry.pid);
         let status_color = if is_stopping {
             theme.fg_muted
         } else {
             match entry.status {
                 AgentStatus::Waiting => theme.warning,
+                AgentStatus::Done => theme.info,
                 AgentStatus::Working => theme.success,
             }
         };
@@ -411,6 +487,8 @@ pub(crate) fn render_agents_sidebar(
         };
         let card_border = if is_active_tab || is_menu_target {
             theme.accent
+        } else if is_unread_done {
+            theme.info
         } else {
             theme.border
         };
@@ -425,6 +503,8 @@ pub(crate) fn render_agents_sidebar(
 
         let status_label = if is_stopping {
             "Stopping…"
+        } else if is_unread_done {
+            "• Done"
         } else {
             entry.status.label()
         };
@@ -712,36 +792,48 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_state_counts_and_filters() {
+    fn sidebar_state_counts_filters_and_unread_done_transitions() {
         let mut st = AgentsSidebarState::new();
-        st.entries = vec![
-            AgentEntry {
-                pid: 1,
-                kind: "Claude",
-                name: "Claude".into(),
-                status: AgentStatus::Waiting,
-                cwd: "/tmp/a".into(),
-                source: AgentSource::External,
+        let entry_tab_working = AgentEntry {
+            pid: 2,
+            kind: "Codex",
+            name: "Codex".into(),
+            status: AgentStatus::Working,
+            cwd: "/tmp/b".into(),
+            source: AgentSource::Tab {
+                tab_index: 1,
+                tab_title: "tab".into(),
             },
-            AgentEntry {
-                pid: 2,
-                kind: "Codex",
-                name: "Codex".into(),
-                status: AgentStatus::Working,
-                cwd: "/tmp/b".into(),
-                source: AgentSource::Tab {
-                    tab_index: 0,
-                    tab_title: "tab".into(),
-                },
-            },
-        ];
+        };
+        let entry_waiting = AgentEntry {
+            pid: 1,
+            kind: "Claude",
+            name: "Claude".into(),
+            status: AgentStatus::Waiting,
+            cwd: "/tmp/a".into(),
+            source: AgentSource::External,
+        };
+        st.apply_scan(vec![entry_waiting.clone(), entry_tab_working.clone()], Some(0));
         assert_eq!(st.waiting_count(), 1);
+        assert!(st.unread_done_pids.is_empty());
+
+        // Tab 1 finishes while tab 0 is focused -> marked unread Done.
+        let mut entry_tab_done = entry_tab_working.clone();
+        entry_tab_done.status = AgentStatus::Done;
+        st.apply_scan(vec![entry_waiting, entry_tab_done], Some(0));
+        assert!(st.unread_done_pids.contains(&2));
         st.filter = AgentFilter::All;
         assert_eq!(st.filtered_len(), 2);
         st.filter = AgentFilter::Waiting;
         assert_eq!(st.filtered_len(), 1);
-        st.filter = AgentFilter::Working;
+        st.filter = AgentFilter::Done;
         assert_eq!(st.filtered_len(), 1);
+        st.filter = AgentFilter::Working;
+        assert_eq!(st.filtered_len(), 0);
+
+        // Switching to tab 1 clears its unread Done marker.
+        st.mark_tab_seen(1);
+        assert!(!st.unread_done_pids.contains(&2));
     }
 
     #[test]
@@ -773,6 +865,7 @@ mod tests {
             },
         ];
         let stopping = HashSet::new();
+        let unread_done = HashSet::new();
         let menu_tab = AgentContextMenu {
             pid: 102,
             x: 1100,
@@ -786,6 +879,7 @@ mod tests {
             active_tab: 0,
             scanning: false,
             stopping_pids: &stopping,
+            unread_done_pids: &unread_done,
             resize_highlight: false,
             context_menu: Some(&menu_tab),
         };

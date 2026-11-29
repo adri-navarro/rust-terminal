@@ -4,8 +4,10 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AgentStatus {
-    /// Agent is waiting for a human response / approval / next prompt.
+    /// Agent is blocked mid-task waiting for a human response, approval, or choice.
     Waiting,
+    /// Agent finished its job and is sitting idle at the prompt.
+    Done,
     /// Agent is actively executing, streaming output, or thinking.
     Working,
 }
@@ -14,6 +16,7 @@ impl AgentStatus {
     pub fn label(self) -> &'static str {
         match self {
             AgentStatus::Waiting => "Waiting",
+            AgentStatus::Done => "Done",
             AgentStatus::Working => "Working",
         }
     }
@@ -23,13 +26,15 @@ impl AgentStatus {
 pub enum AgentFilter {
     All,
     Waiting,
+    Done,
     Working,
 }
 
 impl AgentFilter {
-    pub const ALL: [AgentFilter; 3] = [
+    pub const ALL: [AgentFilter; 4] = [
         AgentFilter::All,
         AgentFilter::Waiting,
+        AgentFilter::Done,
         AgentFilter::Working,
     ];
 
@@ -37,6 +42,7 @@ impl AgentFilter {
         match self {
             AgentFilter::All => "All",
             AgentFilter::Waiting => "Waiting",
+            AgentFilter::Done => "Done",
             AgentFilter::Working => "Working",
         }
     }
@@ -45,6 +51,7 @@ impl AgentFilter {
         match self {
             AgentFilter::All => true,
             AgentFilter::Waiting => status == AgentStatus::Waiting,
+            AgentFilter::Done => status == AgentStatus::Done,
             AgentFilter::Working => status == AgentStatus::Working,
         }
     }
@@ -78,6 +85,7 @@ pub struct TabProbeInput {
     pub has_bell: bool,
     pub last_output_elapsed_secs: f64,
     pub screen_tail: String,
+    pub last_notification: Option<String>,
 }
 
 const RUNTIME_BINS: &[&str] = &[
@@ -169,11 +177,13 @@ pub fn identify_agent_kind(args: &str) -> Option<&'static str> {
     None
 }
 
-/// Determines whether an in-terminal agent tab is Working or Waiting for human input.
+/// Determines whether an in-terminal agent tab is Working, Waiting for a human response
+/// (approval / question / choice), or Done (finished its turn and sitting idle at prompt).
 pub fn detect_tab_status(
-    has_bell: bool,
+    _has_bell: bool,
     last_output_elapsed_secs: f64,
     screen_tail: &str,
+    last_notification: Option<&str>,
     cpu_active: bool,
 ) -> AgentStatus {
     // Active recent PTY streaming almost always means the agent is outputting or animating a spinner.
@@ -182,18 +192,9 @@ pub fn detect_tab_status(
     }
 
     let tail_lower = screen_tail.to_ascii_lowercase();
-
-    // Explicit waiting / approval / human-prompt cues on the terminal screen
-    let has_waiting_cue = has_bell
-        || tail_lower.contains("(y/n)")
-        || tail_lower.contains("[y/n]")
-        || tail_lower.contains("do you want to")
-        || tail_lower.contains("yes, allow")
-        || tail_lower.contains("allow once")
-        || tail_lower.contains("approve")
-        || tail_lower.contains("press enter")
-        || tail_lower.contains("enter to select")
-        || tail_lower.contains("waiting for");
+    let notif_lower = last_notification
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
 
     // Explicit active-work spinner or status cues on the screen
     let has_spinner_char = screen_tail
@@ -203,7 +204,49 @@ pub fn detect_tab_status(
         || tail_lower.contains("esc to interrupt")
         || tail_lower.contains("ctrl+c to cancel")
         || tail_lower.contains("thinking…")
-        || tail_lower.contains("thinking...");
+        || tail_lower.contains("thinking...")
+        || tail_lower.contains("working…")
+        || tail_lower.contains("working...");
+
+    // Explicit interactive prompt / approval / question cues from OSC notification
+    let notif_waiting_cue = !notif_lower.is_empty()
+        && (notif_lower.contains("permission")
+            || notif_lower.contains("approve")
+            || notif_lower.contains("approval")
+            || notif_lower.contains("waiting for")
+            || notif_lower.contains("needs your input")
+            || notif_lower.contains("requires confirmation")
+            || notif_lower.contains("question"));
+
+    // Explicit waiting / approval / human-prompt cues on the terminal screen
+    let has_numbered_choice = tail_lower.lines().any(|line| {
+        let l = line.trim_start();
+        l.starts_with("❯ 1.")
+            || l.starts_with("> 1.")
+            || l.starts_with("1. yes")
+            || l.starts_with("❯ yes")
+    });
+    let has_waiting_cue = notif_waiting_cue
+        || has_numbered_choice
+        || tail_lower.contains("(y/n)")
+        || tail_lower.contains("[y/n]")
+        || tail_lower.contains("(y/n/a)")
+        || tail_lower.contains("[y/n/a]")
+        || tail_lower.contains("do you want to")
+        || tail_lower.contains("would you like to")
+        || tail_lower.contains("yes, allow")
+        || tail_lower.contains("allow once")
+        || tail_lower.contains("allow for this session")
+        || tail_lower.contains("allow always")
+        || tail_lower.contains("approve")
+        || tail_lower.contains("press enter")
+        || tail_lower.contains("enter to select")
+        || tail_lower.contains("enter to confirm")
+        || tail_lower.contains("esc to cancel")
+        || tail_lower.contains("waiting for your")
+        || tail_lower.contains("waiting for input")
+        || tail_lower.contains("waiting for approval")
+        || tail_lower.contains("waiting for response");
 
     if has_waiting_cue && !has_working_cue {
         return AgentStatus::Waiting;
@@ -213,11 +256,14 @@ pub fn detect_tab_status(
         return AgentStatus::Working;
     }
 
-    // Quiet for >= 1.5s and CPU is idle -> sitting at prompt waiting for human response.
-    AgentStatus::Waiting
+    // Quiet for >= 1.5s, CPU idle, and no interactive approval/question prompt -> finished / idle.
+    AgentStatus::Done
 }
 
-/// Determines whether an external (non-tab) agent process is Working or Waiting.
+/// Determines whether an external (non-tab) agent process is Working or Done (idle).
+///
+/// Without PTY screen access, an external process blocked on stdin cannot be distinguished
+/// between an approval prompt and an idle prompt, so idle external agents report `Done`.
 pub fn detect_external_status(
     cpu_pct: f32,
     state: char,
@@ -226,7 +272,7 @@ pub fn detect_external_status(
     if state == 'R' || cpu_pct >= 2.0 || descendant_active {
         AgentStatus::Working
     } else {
-        AgentStatus::Waiting
+        AgentStatus::Done
     }
 }
 
@@ -280,29 +326,51 @@ mod tests {
     }
 
     #[test]
-    fn tab_status_distinguishes_working_and_waiting() {
-        assert_eq!(detect_tab_status(false, 0.3, "", false), AgentStatus::Working);
+    fn tab_status_distinguishes_working_waiting_and_done() {
         assert_eq!(
-            detect_tab_status(false, 5.0, "⠋ Thinking... (esc to interrupt)", false),
+            detect_tab_status(false, 0.3, "", None, false),
             AgentStatus::Working
         );
         assert_eq!(
-            detect_tab_status(true, 3.0, "Do you want to proceed? (y/n)", false),
+            detect_tab_status(false, 5.0, "⠋ Thinking... (esc to interrupt)", None, false),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            detect_tab_status(true, 3.0, "Do you want to proceed? (y/n)", None, false),
             AgentStatus::Waiting
         );
         assert_eq!(
-            detect_tab_status(false, 4.0, "❯ ", false),
+            detect_tab_status(false, 3.0, "❯ 1. Yes\n  2. No", None, false),
             AgentStatus::Waiting
         );
         assert_eq!(
-            detect_tab_status(false, 4.0, "Running cargo test", true),
+            detect_tab_status(
+                false,
+                4.0,
+                "❯ ",
+                Some("Claude needs your permission to run bash"),
+                false
+            ),
+            AgentStatus::Waiting
+        );
+        // Idle at prompt (even with a completion bell or "Task completed" notification) -> Done
+        assert_eq!(
+            detect_tab_status(false, 4.0, "❯ ", None, false),
+            AgentStatus::Done
+        );
+        assert_eq!(
+            detect_tab_status(true, 4.0, "All tests passed.\n❯ ", Some("Task completed"), false),
+            AgentStatus::Done
+        );
+        assert_eq!(
+            detect_tab_status(false, 4.0, "Running cargo test", None, true),
             AgentStatus::Working
         );
     }
 
     #[test]
     fn external_status_uses_cpu_state_and_descendants() {
-        assert_eq!(detect_external_status(0.1, 'S', false), AgentStatus::Waiting);
+        assert_eq!(detect_external_status(0.1, 'S', false), AgentStatus::Done);
         assert_eq!(detect_external_status(5.0, 'S', false), AgentStatus::Working);
         assert_eq!(detect_external_status(0.0, 'R', false), AgentStatus::Working);
         assert_eq!(detect_external_status(0.2, 'S', true), AgentStatus::Working);
@@ -311,11 +379,17 @@ mod tests {
     #[test]
     fn filter_matches_expected_statuses() {
         assert!(AgentFilter::All.matches(AgentStatus::Waiting));
+        assert!(AgentFilter::All.matches(AgentStatus::Done));
         assert!(AgentFilter::All.matches(AgentStatus::Working));
         assert!(AgentFilter::Waiting.matches(AgentStatus::Waiting));
+        assert!(!AgentFilter::Waiting.matches(AgentStatus::Done));
         assert!(!AgentFilter::Waiting.matches(AgentStatus::Working));
+        assert!(AgentFilter::Done.matches(AgentStatus::Done));
+        assert!(!AgentFilter::Done.matches(AgentStatus::Waiting));
+        assert!(!AgentFilter::Done.matches(AgentStatus::Working));
         assert!(AgentFilter::Working.matches(AgentStatus::Working));
         assert!(!AgentFilter::Working.matches(AgentStatus::Waiting));
+        assert!(!AgentFilter::Working.matches(AgentStatus::Done));
     }
 
     #[test]

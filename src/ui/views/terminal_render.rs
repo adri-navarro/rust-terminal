@@ -108,7 +108,13 @@ pub(crate) fn render_terminal_grid(
             let link_hit = hovered_link
                 .filter(|hl| hl.row == r && c >= hl.start_col && c <= hl.end_col);
             if let Some(hl) = link_hit {
-                let base_color = if hl.is_dir { theme.accent } else { theme.info };
+                let base_color = if hl.is_command {
+                    theme.success
+                } else if hl.is_dir {
+                    theme.accent
+                } else {
+                    theme.info
+                };
                 if hl.armed {
                     canvas.fill_rect(px, py + baseline + 2, cell_w as i32, 2, base_color);
                 } else {

@@ -226,7 +226,7 @@ impl TerminalApp {
         (cols, rows)
     }
 
-    pub(crate) fn spawn_tab(&mut self, cwd: Option<PathBuf>) {
+    pub(crate) fn spawn_tab(&mut self, cwd: Option<PathBuf>) -> bool {
         let (cols, rows) = self.grid_dims();
         let proxy = self.proxy.clone();
         let wake_pending = Arc::clone(&self.pty_wake_pending);
@@ -246,9 +246,11 @@ impl TerminalApp {
                 self.tabs.push(tab);
                 self.active_tab = self.tabs.len() - 1;
                 self.request_redraw();
+                true
             }
             Err(e) => {
                 self.show_toast(format!("Tab error: {e}"));
+                false
             }
         }
     }
@@ -258,6 +260,7 @@ impl TerminalApp {
             return;
         }
         self.active_tab = idx;
+        self.agents_sidebar.mark_tab_seen(idx);
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.has_bell = false;
             if let Ok(mut g) = tab.grid.lock() {
@@ -355,6 +358,7 @@ impl TerminalApp {
         match target {
             ClickTarget::Directory(_) => self.cmd_or_ctrl() || self.modifiers.alt_key(),
             ClickTarget::Url(_) | ClickTarget::File(_) => self.cmd_or_ctrl(),
+            ClickTarget::Command(_) => true,
         }
     }
 
@@ -460,6 +464,31 @@ impl TerminalApp {
         self.show_toast(format!("cd {short}"));
         self.request_redraw();
     }
+
+    pub(crate) fn open_command_in_new_tab(&mut self, cmd: &str) {
+        let cwd = self.tabs.get(self.active_tab).and_then(|t| t.cwd_path());
+        if !self.spawn_tab(cwd) {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.write_bytes(cmd.as_bytes());
+        }
+        self.hovered_link = None;
+        self.hovered_cell = None;
+        self.hovered_armed = false;
+        self.last_input = Instant::now();
+        self.cursor_blink_on = true;
+        let short = truncate_tail(cmd, 48);
+        self.show_toast(format!("New tab: {short}"));
+        self.request_redraw();
+    }
+
+    pub(crate) fn copy_command(&mut self, cmd: &str) {
+        if self.set_clipboard_text(cmd) {
+            let short = truncate_tail(cmd, 48);
+            self.show_toast(format!("Copied: {short}"));
+        }
+    }
 }
 
 fn hover_action_hint(
@@ -483,6 +512,11 @@ fn hover_action_hint(
     const OPEN_HINT: &str = "Ctrl+click to open";
 
     #[cfg(target_os = "macos")]
+    const CMD_HINT: &str = "Click to copy  ·  ⌘+click to open in new tab";
+    #[cfg(not(target_os = "macos"))]
+    const CMD_HINT: &str = "Click to copy  ·  Ctrl+click to open in new tab";
+
+    #[cfg(target_os = "macos")]
     const CWD_HINT: &str = "Click to cd  ·  ⌥+click to reveal";
     #[cfg(not(target_os = "macos"))]
     const CWD_HINT: &str = "Click to cd  ·  Alt+click to reveal";
@@ -495,6 +529,7 @@ fn hover_action_hint(
             Some(if is_alt_screen { DIR_ALT_HINT } else { DIR_HINT })
         }
         Some(ClickTarget::Url(_) | ClickTarget::File(_)) => Some(OPEN_HINT),
+        Some(ClickTarget::Command(_)) => Some(CMD_HINT),
         None => None,
     }
 }
@@ -799,18 +834,24 @@ impl TerminalApp {
             .iter()
             .enumerate()
             .map(|(idx, tab)| {
-                let (title, cwd, screen_tail) = tab
+                let (title, cwd, screen_tail, last_notification) = tab
                     .grid
                     .lock()
                     .map(|g| {
                         let t = tab.custom_title.clone().unwrap_or_else(|| g.title.clone());
-                        (t, g.cwd.clone(), g.screen_tail_text(8))
+                        (
+                            t,
+                            g.cwd.clone(),
+                            g.screen_tail_text(16),
+                            g.last_notification.clone(),
+                        )
                     })
                     .unwrap_or_else(|_| {
                         (
                             tab.custom_title.clone().unwrap_or_default(),
                             String::new(),
                             String::new(),
+                            None,
                         )
                     });
                 TabProbeInput {
@@ -821,6 +862,7 @@ impl TerminalApp {
                     has_bell: tab.has_bell,
                     last_output_elapsed_secs: tab.last_output_elapsed_secs(),
                     screen_tail,
+                    last_notification,
                 }
             })
             .collect();
@@ -1229,6 +1271,7 @@ impl TerminalApp {
                 active_tab: self.active_tab,
                 scanning: self.agents_sidebar.scanning,
                 stopping_pids: &self.agents_sidebar.stopping_pids,
+                unread_done_pids: &self.agents_sidebar.unread_done_pids,
                 resize_highlight: self.resizing_agents_sidebar || self.hovered_agents_resize,
                 context_menu: self.agents_sidebar.context_menu.as_ref(),
             })
@@ -1258,12 +1301,21 @@ impl TerminalApp {
         } else {
             None
         };
+        let cmd_mod = if cfg!(target_os = "macos") {
+            self.modifiers.super_key()
+        } else {
+            self.modifiers.control_key()
+        };
         let hovered_link_view = self.hovered_link.as_ref().map(|(r, s, e, target)| HoveredLinkView {
             row: *r,
             start_col: *s,
             end_col: *e,
-            armed: self.hovered_armed,
+            armed: match target {
+                ClickTarget::Command(_) => cmd_mod,
+                _ => self.hovered_armed,
+            },
             is_dir: matches!(target, ClickTarget::Directory(_)),
+            is_command: matches!(target, ClickTarget::Command(_)),
         });
         let renaming_tab = self
             .tab_rename
@@ -1556,18 +1608,15 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 self.trigger_git_scan(false);
             }
             UserEvent::AgentsUpdated(entries) => {
-                self.agents_sidebar.scanning = false;
-                self.agents_sidebar.last_scan = Some(Instant::now());
-                self.agents_sidebar
-                    .stopping_pids
-                    .retain(|pid| entries.iter().any(|e| e.pid == *pid));
-                if let Some(ref menu) = self.agents_sidebar.context_menu {
-                    if !entries.iter().any(|e| e.pid == menu.pid) {
-                        self.agents_sidebar.context_menu = None;
-                    }
-                }
-                self.agents_sidebar.entries = entries;
-                self.agents_sidebar.clamp_scroll();
+                let term_visible = !self.palette.open
+                    && !self.usage.open
+                    && !self.monitor.open
+                    && !self.commands.open
+                    && !self.settings.open
+                    && !self.docker.open
+                    && !self.git.open;
+                let active_visible_tab = term_visible.then_some(self.active_tab);
+                self.agents_sidebar.apply_scan(entries, active_visible_tab);
                 self.request_redraw();
             }
             UserEvent::AgentStopped { pid, name, result } => {
@@ -1717,6 +1766,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods.state();
                 self.update_hovered_link();
+                if matches!(self.hovered_link, Some((_, _, _, ClickTarget::Command(_)))) {
+                    self.request_redraw();
+                }
             }
             WindowEvent::DroppedFile(path) => {
                 if self.is_terminal_visible() {
@@ -2546,6 +2598,10 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     self.open_url(&url);
                                     return;
                                 }
+                                ClickTarget::Command(cmd) if self.cmd_or_ctrl() => {
+                                    self.open_command_in_new_tab(&cmd);
+                                    return;
+                                }
                                 _ => {}
                             }
                         }
@@ -2626,6 +2682,13 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             }
                         }
                         if cleared {
+                            if !self.cmd_or_ctrl() && !self.modifiers.alt_key() {
+                                if let Some((_, _, _, ClickTarget::Command(cmd))) =
+                                    self.hovered_link.clone()
+                                {
+                                    self.copy_command(&cmd);
+                                }
+                            }
                             self.request_redraw();
                         } else if should_copy && self.cfg.copy_on_select {
                             self.copy_selection();

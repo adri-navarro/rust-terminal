@@ -78,6 +78,7 @@ pub fn scan_agents(tabs: &[TabProbeInput]) -> Vec<AgentEntry> {
                 tab.has_bell,
                 tab.last_output_elapsed_secs,
                 &tab.screen_tail,
+                tab.last_notification.as_deref(),
                 cpu_active,
             );
             let cwd = if !proc_cwd.is_empty() {

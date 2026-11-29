@@ -185,6 +185,11 @@ impl TerminalTab {
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            if let Ok(mut g) = self.grid.try_lock() {
+                g.last_notification = None;
+            }
+        }
         if let Ok(mut w) = self.writer.lock() {
             let _ = w.write_all(bytes);
             let _ = w.flush();

@@ -148,6 +148,7 @@ pub enum ClickTarget {
     Url(String),
     Directory(PathBuf),
     File(PathBuf),
+    Command(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +231,8 @@ pub struct TerminalGrid {
     /// Bitmask of enabled tracking modes: 1 = 1000, 2 = 1002, 4 = 1003.
     mouse_modes: u8,
     pub bell_rung: bool,
+    /// Most recent desktop notification payload received via OSC 9 / 777;notify / 99.
+    pub last_notification: Option<String>,
     pub title: String,
     pub cwd: String,
     pub git_branch: String,
@@ -271,6 +274,7 @@ impl TerminalGrid {
             mouse_sgr: false,
             mouse_modes: 0,
             bell_rung: false,
+            last_notification: None,
             title: "itsadri".to_string(),
             cwd: String::new(),
             git_branch: String::new(),
@@ -640,8 +644,9 @@ impl TerminalGrid {
         None
     }
 
-    /// Detect a clickable link (OSC 8, `http(s)://`, `file://`) or existing filesystem
-    /// directory/file path (absolute, `~/`, relative, or bare name in `cwd`) at `(vis_row, col)`.
+    /// Detect a clickable link (OSC 8, `http(s)://`, `file://`), existing filesystem
+    /// directory/file path (absolute, `~/`, relative, or bare name in `cwd`), or shell
+    /// command (backticked, prompt-prefixed, or standalone CLI line) at `(vis_row, col)`.
     /// Returns `(start_col, end_col_inclusive, ClickTarget)`.
     pub fn link_or_path_at(
         &self,
@@ -666,52 +671,66 @@ impl TerminalGrid {
 
         let row = self.visible_row(vis_row)?;
         let chars: Vec<char> = row.iter().map(|c| c.ch).collect();
-        if col >= chars.len() || is_path_delimiter(chars[col]) {
+        if col >= chars.len() {
             return None;
         }
 
-        let mut start = col;
-        while start > 0 && !is_path_delimiter(chars[start - 1]) {
-            start -= 1;
-        }
-        let mut end = col + 1;
-        while end < chars.len() && !is_path_delimiter(chars[end]) {
-            end += 1;
+        // Inline backticked command (e.g. `cargo test --locked`).
+        if let Some((s, e, cmd)) = detect_backtick_command_at(&chars, col) {
+            return Some((s, e, ClickTarget::Command(cmd)));
         }
 
-        // Trim leading punctuation that commonly prefixes paths in logs/prompts.
-        while start < end && matches!(chars[start], ',' | ':' | ';') {
-            start += 1;
-        }
-        // Trim trailing punctuation that commonly follows paths in output.
-        while end > start && matches!(chars[end - 1], ',' | ';' | ':' | '!') {
-            end -= 1;
-        }
-        if start >= end || col < start || col >= end {
-            return None;
-        }
+        if !is_path_delimiter(chars[col]) {
+            let mut start = col;
+            while start > 0 && !is_path_delimiter(chars[start - 1]) {
+                start -= 1;
+            }
+            let mut end = col + 1;
+            while end < chars.len() && !is_path_delimiter(chars[end]) {
+                end += 1;
+            }
 
-        let raw: String = chars[start..end].iter().collect();
+            // Trim leading punctuation that commonly prefixes paths in logs/prompts.
+            while start < end && matches!(chars[start], ',' | ':' | ';') {
+                start += 1;
+            }
+            // Trim trailing punctuation that commonly follows paths in output.
+            while end > start && matches!(chars[end - 1], ',' | ';' | ':' | '!') {
+                end -= 1;
+            }
+            if start < end && col >= start && col < end {
+                let raw: String = chars[start..end].iter().collect();
 
-        // Try the raw token (with optional :line[:col] stripped), and if it ends in '.'
-        // (e.g. end-of-sentence "README.md.") also try without the trailing period.
-        let mut candidates: Vec<(usize, usize, &str)> = Vec::with_capacity(2);
-        let stripped = strip_line_col_suffix(&raw);
-        candidates.push((start, end - 1, stripped));
-        if raw.ends_with('.') && raw != "." && raw != ".." {
-            let trimmed = raw.trim_end_matches('.');
-            if !trimmed.is_empty() {
-                let trim_len = trimmed.chars().count();
-                if col < start + trim_len {
-                    candidates.push((start, start + trim_len - 1, strip_line_col_suffix(trimmed)));
+                // Try the raw token (with optional :line[:col] stripped), and if it ends in '.'
+                // (e.g. end-of-sentence "README.md.") also try without the trailing period.
+                let mut candidates: Vec<(usize, usize, &str)> = Vec::with_capacity(2);
+                let stripped = strip_line_col_suffix(&raw);
+                candidates.push((start, end - 1, stripped));
+                if raw.ends_with('.') && raw != "." && raw != ".." {
+                    let trimmed = raw.trim_end_matches('.');
+                    if !trimmed.is_empty() {
+                        let trim_len = trimmed.chars().count();
+                        if col < start + trim_len {
+                            candidates.push((
+                                start,
+                                start + trim_len - 1,
+                                strip_line_col_suffix(trimmed),
+                            ));
+                        }
+                    }
+                }
+
+                for (c_start, c_end, cand) in candidates {
+                    if let Some(target) = resolve_existing_path(cand, cwd) {
+                        return Some((c_start, c_end, target));
+                    }
                 }
             }
         }
 
-        for (c_start, c_end, cand) in candidates {
-            if let Some(target) = resolve_existing_path(cand, cwd) {
-                return Some((c_start, c_end, target));
-            }
+        // Prompt-prefixed or standalone CLI command line.
+        if let Some((s, e, cmd)) = detect_line_command_at(&chars, col) {
+            return Some((s, e, ClickTarget::Command(cmd)));
         }
 
         None
@@ -1168,6 +1187,452 @@ fn resolve_existing_path(cand: &str, cwd: Option<&Path>) -> Option<ClickTarget> 
             }
         }
     }
+    None
+}
+
+fn is_box_border(c: char) -> bool {
+    matches!(c, '│' | '┃' | '║' | '├' | '┣' | '╠' | '┤' | '┫' | '╣' | '└' | '┘' | '╰' | '╯')
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((key, _val)) = tok.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_command_wrapper(tok: &str) -> bool {
+    matches!(tok, "sudo" | "doas" | "env" | "nohup" | "time" | "command" | "exec")
+}
+
+fn is_standalone_single_command(tok: &str) -> bool {
+    matches!(
+        tok,
+        "ls" | "ll"
+            | "la"
+            | "pwd"
+            | "whoami"
+            | "clear"
+            | "htop"
+            | "btop"
+            | "top"
+            | "lazygit"
+            | "lazydocker"
+            | "tmux"
+            | "k9s"
+            | "nvim"
+            | "vim"
+            | "tig"
+            | "neofetch"
+            | "fastfetch"
+            | "claude"
+            | "codex"
+            | "opencode"
+            | "irb"
+            | "iex"
+            | "ghci"
+    )
+}
+
+fn is_known_cli_command(tok: &str) -> bool {
+    matches!(
+        tok,
+        // Rust / build
+        "cargo" | "rustc" | "rustup" | "clippy" | "cmake" | "ninja" | "meson" | "bazel" | "just"
+        // VCS
+        | "git" | "gh" | "glab" | "hg" | "svn" | "jj" | "lazygit" | "tig"
+        // JS / TS
+        | "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "bun" | "bunx" | "deno" | "node" | "nvm"
+        | "fnm" | "tsc" | "vite" | "next" | "nuxt" | "eslint" | "prettier" | "vitest" | "jest"
+        | "playwright"
+        // Python
+        | "python" | "python3" | "pip" | "pip3" | "pipx" | "uv" | "poetry" | "pytest" | "ruff"
+        | "mypy" | "uvicorn" | "gunicorn" | "flask" | "django-admin" | "conda" | "mamba"
+        // Containers / Cloud / Infra
+        | "docker" | "docker-compose" | "podman" | "kubectl" | "helm" | "k9s" | "terraform"
+        | "tofu" | "ansible" | "vagrant" | "aws" | "gcloud" | "az" | "flyctl" | "fly" | "vercel"
+        | "netlify" | "wrangler" | "supabase" | "railway" | "pulumi" | "minikube" | "kind"
+        // Mobile / JVM / other languages
+        | "gradle" | "gradlew" | "mvn" | "adb" | "fastboot" | "flutter" | "dart" | "xcodebuild"
+        | "xcrun" | "pod" | "swift" | "ruby" | "bundle" | "gem" | "rails" | "php" | "composer"
+        | "artisan" | "elixir" | "mix" | "iex" | "zig" | "dotnet"
+        // Package managers
+        | "brew" | "apt" | "apt-get" | "dpkg" | "dnf" | "yum" | "pacman" | "yay" | "paru"
+        | "apk" | "nix" | "nix-shell" | "nix-env" | "zypper" | "flatpak" | "snap" | "winget"
+        | "choco" | "scoop" | "mise" | "asdf"
+        // Unix / Network / System
+        | "ssh" | "scp" | "sftp" | "rsync" | "curl" | "wget" | "xh" | "dig" | "nslookup" | "nc"
+        | "ncat" | "nmap" | "ping" | "traceroute" | "netstat" | "ss" | "lsof" | "iptables"
+        | "ufw" | "systemctl" | "journalctl" | "launchctl" | "service" | "tmux" | "screen"
+        | "chmod" | "chown" | "mkdir" | "rmdir" | "rm" | "cp" | "mv" | "ln" | "touch" | "ls"
+        | "ll" | "la" | "cd" | "pwd" | "echo" | "printf" | "grep" | "rg" | "ag" | "fd" | "fzf"
+        | "sed" | "awk" | "jq" | "yq" | "xargs" | "tar" | "unzip" | "zip" | "gzip" | "gunzip"
+        | "zstd" | "psql" | "mysql" | "sqlite3" | "redis-cli" | "mongosh" | "htop" | "btop"
+        | "ps" | "pgrep" | "pkill" | "df" | "du" | "free" | "uname" | "whoami" | "export"
+        | "unset" | "source" | "alias" | "vim" | "nvim" | "nano" | "emacs" | "code" | "cursor"
+        | "zed" | "bat" | "eza" | "exa" | "tree" | "diff" | "patch" | "wc" | "tee" | "pbcopy"
+        | "pbpaste" | "xclip" | "xsel" | "wl-copy" | "wl-paste" | "ffmpeg" | "ffprobe"
+        | "magick" | "openssl" | "gpg" | "base64" | "shasum" | "sha256sum" | "md5sum"
+        | "claude" | "codex" | "opencode" | "aider" | "ollama" | "sh" | "bash" | "zsh" | "fish"
+    )
+}
+
+fn is_contextual_cli_command(cmd: &str, rest: &[&str]) -> bool {
+    let Some(&first_arg) = rest.first() else {
+        return false;
+    };
+    match cmd {
+        "go" => matches!(
+            first_arg,
+            "run" | "build" | "test" | "mod" | "get" | "install" | "fmt" | "vet" | "doc" | "env"
+                | "version" | "generate" | "work" | "tool" | "clean" | "list"
+        ),
+        "make" => {
+            first_arg.starts_with('-')
+                || (rest.len() == 1
+                    && !first_arg.is_empty()
+                    && !is_english_prose_second_word(first_arg)
+                    && first_arg
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')))
+        }
+        "find" => {
+            first_arg == "."
+                || first_arg == ".."
+                || first_arg.starts_with('/')
+                || first_arg.starts_with("./")
+                || first_arg.starts_with("~/")
+                || first_arg.starts_with('-')
+        }
+        "cat" | "head" | "tail" | "less" | "more" => {
+            first_arg.starts_with('-')
+                || first_arg.contains('/')
+                || first_arg.contains('.')
+                || first_arg.starts_with('~')
+        }
+        "kill" => {
+            first_arg.starts_with('-') || first_arg.chars().all(|c| c.is_ascii_digit())
+        }
+        "open" => {
+            first_arg == "."
+                || first_arg == ".."
+                || first_arg.starts_with('-')
+                || first_arg.starts_with('/')
+                || first_arg.starts_with("./")
+                || first_arg.starts_with("~/")
+                || first_arg.starts_with("http://")
+                || first_arg.starts_with("https://")
+        }
+        _ => false,
+    }
+}
+
+fn is_english_prose_second_word(tok: &str) -> bool {
+    matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "is" | "was"
+            | "are"
+            | "were"
+            | "will"
+            | "can"
+            | "should"
+            | "would"
+            | "could"
+            | "has"
+            | "have"
+            | "had"
+            | "does"
+            | "did"
+            | "to"
+            | "the"
+            | "a"
+            | "an"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "and"
+            | "or"
+            | "but"
+            | "not"
+            | "in"
+            | "on"
+            | "of"
+            | "sure"
+            | "it"
+    )
+}
+
+fn is_plain_doc_or_source_ext(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    [
+        ".md", ".txt", ".rs", ".toml", ".json", ".yaml", ".yml", ".ts", ".tsx", ".js", ".jsx",
+        ".css", ".html", ".xml", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".lock",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn looks_like_prose_ending(s: &str, last_tok: &str) -> bool {
+    let Some(last_ch) = s.chars().last() else {
+        return true;
+    };
+    if matches!(last_ch, '?' | '!' | ',') {
+        return true;
+    }
+    if last_ch == '.' {
+        // Allow paths like `code .`, `git add .`, `cd ..`, `go test ./...`, `./foo.sh`.
+        let is_dot_path = last_tok == "."
+            || last_tok == ".."
+            || last_tok.ends_with("/.")
+            || last_tok.ends_with("/..")
+            || last_tok.ends_with("/...");
+        if !is_dot_path {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `raw` looks like a shell command invocation.
+/// When `after_explicit_prompt` is `true` (e.g. `$ ...` or `❯ ...`), unknown lowercase
+/// command names with arguments or flags are also accepted.
+fn looks_like_command(raw: &str, after_explicit_prompt: bool) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let mut idx = 0;
+    let mut saw_env_or_wrapper = false;
+    while idx < tokens.len() && (is_env_assignment(tokens[idx]) || is_command_wrapper(tokens[idx]))
+    {
+        saw_env_or_wrapper = true;
+        idx += 1;
+    }
+    if idx >= tokens.len() {
+        return false;
+    }
+
+    let cmd = tokens[idx];
+    let rest = &tokens[idx + 1..];
+
+    // Reject obvious prose endings on standalone lines.
+    if !after_explicit_prompt && looks_like_prose_ending(trimmed, tokens[tokens.len() - 1]) {
+        return false;
+    }
+
+    // Relative or absolute executable invocation (e.g. `./gradlew test`, `./run.sh`).
+    if cmd.starts_with("./") || cmd.starts_with("../") {
+        let name = cmd.trim_start_matches("./").trim_start_matches("../");
+        if name.is_empty() {
+            return false;
+        }
+        return !rest.is_empty() || !is_plain_doc_or_source_ext(cmd);
+    }
+
+    if is_known_cli_command(cmd) {
+        if rest.is_empty() {
+            return saw_env_or_wrapper || is_standalone_single_command(cmd);
+        }
+        if !after_explicit_prompt && is_english_prose_second_word(rest[0]) {
+            return false;
+        }
+        return true;
+    }
+
+    if is_contextual_cli_command(cmd, rest) {
+        return true;
+    }
+
+    // After an explicit shell prompt (`$ `, `❯ `, `% `), accept plausible command names
+    // (lowercase identifier/path, not a bare number like `$ 50.00`).
+    if after_explicit_prompt {
+        let valid_cmd = cmd
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '/' || c == '~')
+            && cmd.chars().all(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~')
+            });
+        return valid_cmd && (!rest.is_empty() || saw_env_or_wrapper || cmd.contains('/'));
+    }
+
+    false
+}
+
+/// Strip an optional leading `$ `, `❯ `, `% `, or `# ` inside backticks, returning
+/// `(offset_in_chars, remaining_slice)`.
+fn strip_inline_prompt_prefix(chars: &[char]) -> usize {
+    if chars.len() >= 2 && matches!(chars[0], '$' | '❯' | '%' | '#') && chars[1] == ' ' {
+        let mut off = 2;
+        while off < chars.len() && chars[off] == ' ' {
+            off += 1;
+        }
+        off
+    } else {
+        0
+    }
+}
+
+/// Detect an inline backticked command (e.g. `` `cargo test --locked` ``) covering `col`.
+fn detect_backtick_command_at(chars: &[char], col: usize) -> Option<(usize, usize, String)> {
+    let mut i = 0;
+    let mut open_pos: Option<usize> = None;
+
+    while i < chars.len() {
+        if chars[i] == '`' {
+            // Skip multi-backtick fences (e.g. ```).
+            let run_start = i;
+            while i < chars.len() && chars[i] == '`' {
+                i += 1;
+            }
+            if i - run_start > 1 {
+                open_pos = None;
+                continue;
+            }
+
+            if let Some(open) = open_pos.take() {
+                let close = run_start;
+                if col > open && col < close {
+                    let mut s = open + 1;
+                    let mut e = close;
+                    while s < e && chars[s].is_whitespace() {
+                        s += 1;
+                    }
+                    while e > s && chars[e - 1].is_whitespace() {
+                        e -= 1;
+                    }
+                    let prompt_off = strip_inline_prompt_prefix(&chars[s..e]);
+                    let had_prompt = prompt_off > 0;
+                    s += prompt_off;
+                    if s < e && col >= s && col < e {
+                        let cmd: String = chars[s..e].iter().collect();
+                        if looks_like_command(&cmd, had_prompt) {
+                            return Some((s, e - 1, cmd));
+                        }
+                    }
+                    return None;
+                }
+            } else {
+                open_pos = Some(run_start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Detect a prompt-prefixed command line (`$ cmd`, `❯ cmd`, `% cmd`, `user@host$ cmd`, `> cmd`)
+/// or a standalone line starting with a known CLI command covering `col`.
+fn detect_line_command_at(chars: &[char], col: usize) -> Option<(usize, usize, String)> {
+    // Strip optional leading whitespace and a single TUI left box border.
+    let mut left = 0;
+    while left < chars.len() && chars[left].is_whitespace() {
+        left += 1;
+    }
+    if left < chars.len() && is_box_border(chars[left]) {
+        left += 1;
+        while left < chars.len() && chars[left].is_whitespace() {
+            left += 1;
+        }
+    }
+
+    // Stop before a trailing TUI right box border and trim trailing whitespace.
+    let mut right = chars.len();
+    while right > left && chars[right - 1].is_whitespace() {
+        right -= 1;
+    }
+    if right > left && is_box_border(chars[right - 1]) {
+        right -= 1;
+        while right > left && chars[right - 1].is_whitespace() {
+            right -= 1;
+        }
+    }
+
+    if left >= right || col < left || col >= right {
+        return None;
+    }
+
+    // 1. Direct prompt prefix at start of content: `$ `, `❯ `, `% `, or `> `.
+    if right - left >= 2
+        && matches!(chars[left], '$' | '❯' | '%' | '>')
+        && chars[left + 1] == ' '
+    {
+        let explicit_prompt = chars[left] != '>';
+        let mut cmd_start = left + 2;
+        while cmd_start < right && chars[cmd_start].is_whitespace() {
+            cmd_start += 1;
+        }
+        if cmd_start < right && col >= cmd_start && col < right {
+            let cmd: String = chars[cmd_start..right].iter().collect();
+            if looks_like_command(&cmd, explicit_prompt) {
+                return Some((cmd_start, right - 1, cmd));
+            }
+        }
+        return None;
+    }
+
+    // 2. Shell prompt with path/host prefix before `❯ ` (e.g. `~/proj ❯ cargo test`)
+    //    or non-whitespace prefix ending in `$ ` / `% ` (e.g. `user@host:~/proj$ git status`).
+    let scan_limit = right.min(left + 48);
+    for idx in (left + 1)..scan_limit {
+        if chars[idx] == '❯' && idx + 1 < right && chars[idx + 1] == ' ' {
+            let mut cmd_start = idx + 2;
+            while cmd_start < right && chars[cmd_start].is_whitespace() {
+                cmd_start += 1;
+            }
+            if cmd_start < right && col >= cmd_start && col < right {
+                let cmd: String = chars[cmd_start..right].iter().collect();
+                if looks_like_command(&cmd, true) {
+                    return Some((cmd_start, right - 1, cmd));
+                }
+            }
+            return None;
+        }
+    }
+    // Check `prefix$ cmd` or `prefix% cmd` where `prefix` has no spaces (like `user@host:~/dir$`).
+    let mut tok_end = left;
+    while tok_end < scan_limit && !chars[tok_end].is_whitespace() {
+        tok_end += 1;
+    }
+    if tok_end > left + 1
+        && tok_end < right
+        && matches!(chars[tok_end - 1], '$' | '%')
+        && chars[tok_end] == ' '
+    {
+        let mut cmd_start = tok_end + 1;
+        while cmd_start < right && chars[cmd_start].is_whitespace() {
+            cmd_start += 1;
+        }
+        if cmd_start < right && col >= cmd_start && col < right {
+            let cmd: String = chars[cmd_start..right].iter().collect();
+            if looks_like_command(&cmd, true) {
+                return Some((cmd_start, right - 1, cmd));
+            }
+        }
+        return None;
+    }
+
+    // 3. Standalone CLI command line (e.g. `cargo test --locked`, `git status`, `./run.sh`).
+    let cmd: String = chars[left..right].iter().collect();
+    if looks_like_command(&cmd, false) {
+        return Some((left, right - 1, cmd));
+    }
+
     None
 }
 
@@ -1695,12 +2160,64 @@ impl Perform for TerminalGrid {
                     .unwrap_or("");
                 self.cur_hyperlink = self.intern_hyperlink(uri);
             }
+            "9" => {
+                // OSC 9 ; message ST (iTerm2 / Claude Code / Codex notifications).
+                // Ignore ConEmu progress sequences (`OSC 9 ; 4 ; state ; progress`).
+                let first_arg = params
+                    .get(1)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("");
+                let is_conemu_progress = first_arg == "4" && params.len() >= 3;
+                if !is_conemu_progress {
+                    let msg = params[1..]
+                        .iter()
+                        .filter_map(|b| std::str::from_utf8(b).ok())
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let trimmed = msg.trim();
+                    if !trimmed.is_empty() {
+                        self.last_notification = Some(trimmed.to_string());
+                    }
+                }
+            }
+            "99" => {
+                // OSC 99 ; metadata ; payload ST (Kitty desktop notifications).
+                let payload = params
+                    .get(2)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or("")
+                    .trim();
+                if !payload.is_empty() {
+                    self.last_notification = Some(payload.to_string());
+                }
+            }
             "777" => {
                 let kind = params
                     .get(1)
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .unwrap_or("");
                 match kind {
+                    "notify" => {
+                        let title = params
+                            .get(2)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .unwrap_or("")
+                            .trim();
+                        let body = params
+                            .get(3)
+                            .and_then(|b| std::str::from_utf8(b).ok())
+                            .unwrap_or("")
+                            .trim();
+                        let combined = match (title.is_empty(), body.is_empty()) {
+                            (false, false) => format!("{title}: {body}"),
+                            (false, true) => title.to_string(),
+                            (true, false) => body.to_string(),
+                            (true, true) => String::new(),
+                        };
+                        if !combined.is_empty() {
+                            self.last_notification = Some(combined);
+                        }
+                    }
                     "git" => {
                         self.git_branch = params
                             .get(2)
@@ -1901,6 +2418,100 @@ mod ux_tests {
     }
 
     #[test]
+    fn link_or_path_at_detects_commands_and_rejects_prose() {
+        let mut g = TerminalGrid::new(120, 14, 100);
+        // Row 0: inline backticks (two commands separated by prose, plus non-command identifier)
+        feed(&mut g, "Run `cargo test --locked` or `$ git status` (not `ClickTarget`)\r\n");
+        // Row 1: direct `$ ` prompt
+        feed(&mut g, "  $ npm run dev\r\n");
+        // Row 2: shell prompt with path + `❯ `
+        feed(&mut g, "~/proj ❯ docker compose up -d\r\n");
+        // Row 3: bash user@host:dir$ prompt
+        feed(&mut g, "adri@mac:~/app$ ls -la\r\n");
+        // Row 4: standalone CLI command line with indentation
+        feed(&mut g, "    git add .\r\n");
+        // Row 5: standalone relative executable script
+        feed(&mut g, "./scripts/deploy.sh --prod\r\n");
+        // Row 6: TUI boxed standalone command
+        feed(&mut g, "│ go test ./... │\r\n");
+        // Row 7: markdown blockquote (not a command)
+        feed(&mut g, "> Note: this is a regular blockquote\r\n");
+        // Row 8: prose starting with CLI tool name
+        feed(&mut g, "git is not installed on this machine.\r\n");
+        // Row 9: prose starting with contextual command word
+        feed(&mut g, "make sure the build passes before merging\r\n");
+        // Row 10: dollar amount (not a prompt)
+        feed(&mut g, "$ 50.00 total\r\n");
+        // Row 11: contextual `make build`
+        feed(&mut g, "make build\r\n");
+
+        // Row 0: hovering inside first backticked command (including space at col 10)
+        assert_eq!(
+            g.link_or_path_at(0, 10, None),
+            Some((5, 23, ClickTarget::Command("cargo test --locked".to_string())))
+        );
+        // Hovering prose between the two backtick spans returns None
+        assert_eq!(g.link_or_path_at(0, 26, None), None);
+        // Hovering second backticked command strips leading `$ `
+        assert_eq!(
+            g.link_or_path_at(0, 35, None),
+            Some((32, 41, ClickTarget::Command("git status".to_string())))
+        );
+        // Hovering non-command identifier in backticks returns None
+        assert_eq!(g.link_or_path_at(0, 52, None), None);
+
+        // Row 1: `$ npm run dev`
+        assert_eq!(
+            g.link_or_path_at(1, 6, None),
+            Some((4, 14, ClickTarget::Command("npm run dev".to_string())))
+        );
+        // Hovering before command on `$ ` returns None
+        assert_eq!(g.link_or_path_at(1, 2, None), None);
+
+        // Row 2: `~/proj ❯ docker compose up -d`
+        assert_eq!(
+            g.link_or_path_at(2, 12, None),
+            Some((9, 28, ClickTarget::Command("docker compose up -d".to_string())))
+        );
+
+        // Row 3: `adri@mac:~/app$ ls -la`
+        assert_eq!(
+            g.link_or_path_at(3, 18, None),
+            Some((16, 21, ClickTarget::Command("ls -la".to_string())))
+        );
+
+        // Row 4: `    git add .`
+        assert_eq!(
+            g.link_or_path_at(4, 6, None),
+            Some((4, 12, ClickTarget::Command("git add .".to_string())))
+        );
+
+        // Row 5: `./scripts/deploy.sh --prod`
+        assert_eq!(
+            g.link_or_path_at(5, 4, None),
+            Some((0, 25, ClickTarget::Command("./scripts/deploy.sh --prod".to_string())))
+        );
+
+        // Row 6: `│ go test ./... │`
+        assert_eq!(
+            g.link_or_path_at(6, 5, None),
+            Some((2, 14, ClickTarget::Command("go test ./...".to_string())))
+        );
+
+        // Rows 7-10: prose / blockquote / currency rejected
+        assert_eq!(g.link_or_path_at(7, 5, None), None);
+        assert_eq!(g.link_or_path_at(8, 2, None), None);
+        assert_eq!(g.link_or_path_at(9, 2, None), None);
+        assert_eq!(g.link_or_path_at(10, 4, None), None);
+
+        // Row 11: `make build`
+        assert_eq!(
+            g.link_or_path_at(11, 3, None),
+            Some((0, 9, ClickTarget::Command("make build".to_string())))
+        );
+    }
+
+    #[test]
     fn wide_chars_occupy_two_cells_wrap_at_edge_and_clean_overwrites() {
         let mut g = TerminalGrid::new(6, 4, 10);
         // "ab" (cols 0,1) + "中" (cols 2,3) + "c" (col 4) -> cursor at col 5
@@ -1998,5 +2609,30 @@ mod ux_tests {
         feed(&mut g, "\x1b7BCDE\x1b8Z");
         assert_eq!(g.cursor_row, 0);
         assert_eq!(g.cells[0][1].ch, 'Z');
+    }
+
+    #[test]
+    fn captures_osc_notifications_and_ignores_conemu_progress() {
+        let mut g = TerminalGrid::new(20, 4, 10);
+        assert_eq!(g.last_notification, None);
+
+        // ConEmu progress OSC 9;4;1;50 must be ignored
+        feed(&mut g, "\x1b]9;4;1;50\x07");
+        assert_eq!(g.last_notification, None);
+
+        // OSC 9 notification
+        feed(&mut g, "\x1b]9;Claude needs your permission\x07");
+        assert_eq!(
+            g.last_notification.as_deref(),
+            Some("Claude needs your permission")
+        );
+
+        // OSC 777;notify
+        feed(&mut g, "\x1b]777;notify;Codex;Task completed\x1b\\");
+        assert_eq!(g.last_notification.as_deref(), Some("Codex: Task completed"));
+
+        // OSC 99 (Kitty)
+        feed(&mut g, "\x1b]99;i=1;Waiting for approval\x1b\\");
+        assert_eq!(g.last_notification.as_deref(), Some("Waiting for approval"));
     }
 }

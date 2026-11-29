@@ -136,6 +136,7 @@ pub struct HoveredLinkView {
     pub end_col: usize,
     pub armed: bool,
     pub is_dir: bool,
+    pub is_command: bool,
 }
 
 pub struct TabSummary {
