@@ -119,6 +119,47 @@ pub(crate) fn render_git_view(
     );
     hit_zones.git_fetch_all_btn = Some(fa_rect);
 
+    // Directories button
+    rx -= 8;
+    let dirs_label = if gv.scan_roots.is_empty() {
+        "+ Add Dir".to_string()
+    } else {
+        format!("Dirs ({})", gv.scan_roots.len())
+    };
+    let dirs_w = font.measure_text(&dirs_label, fs(16.0)) + 20;
+    rx -= dirs_w;
+    let dirs_rect = Rect { x: rx, y: hy + 4, w: dirs_w, h: btn_h };
+    let dirs_highlight = gv.dirs_form.is_some() || gv.scan_roots.is_empty();
+    canvas.fill_rounded_rect(
+        dirs_rect.x,
+        dirs_rect.y,
+        dirs_rect.w,
+        dirs_rect.h,
+        6,
+        if dirs_highlight { theme.accent_soft } else { theme.surface_alt },
+        255,
+    );
+    canvas.stroke_rounded_rect(
+        dirs_rect.x,
+        dirs_rect.y,
+        dirs_rect.w,
+        dirs_rect.h,
+        6,
+        if dirs_highlight { theme.accent } else { theme.border },
+        210,
+    );
+    canvas.draw_text_clipped(
+        font,
+        &dirs_label,
+        FontStyle::Bold,
+        fs(16.0),
+        dirs_rect.x + 10,
+        btn_base,
+        dirs_rect.x + dirs_rect.w - 4,
+        if dirs_highlight { theme.accent } else { theme.fg },
+    );
+    hit_zones.git_dirs_btn = Some(dirs_rect);
+
     let header_max_x = (rx - 12).max(content_x + 180);
     canvas.draw_text_clipped(
         font,
@@ -132,7 +173,18 @@ pub(crate) fn render_git_view(
     );
 
     let sub_y = hy + sc(46);
-    if let Some(snap) = gv.snapshot {
+    if gv.scan_roots.is_empty() {
+        canvas.draw_text_clipped(
+            font,
+            "No search directories configured  ·  click '+ Add Dir' or press Alt+D",
+            FontStyle::Regular,
+            fs(14.5),
+            content_x,
+            sub_y,
+            content_x + content_w,
+            theme.fg_muted,
+        );
+    } else if let Some(snap) = gv.snapshot {
         let gh_status = if !snap.gh_available {
             "gh CLI not found"
         } else if snap.gh_loading {
@@ -142,12 +194,15 @@ pub(crate) fn render_git_view(
         } else {
             "gh not logged in"
         };
+        let dir_word = if gv.scan_roots.len() == 1 { "dir" } else { "dirs" };
         let sub = format!(
-            "{} repos  ·  {} dirty  ·  {} unpushed  ·  {} open PRs  ·  {}",
+            "{} repos  ·  {} dirty  ·  {} unpushed  ·  {} open PRs  ·  {} {}  ·  {}",
             snap.repos.len(),
             snap.dirty_count(),
             snap.unpushed_count(),
             snap.total_open_prs(),
+            gv.scan_roots.len(),
+            dir_word,
             gh_status,
         );
         canvas.draw_text_clipped(
@@ -163,7 +218,7 @@ pub(crate) fn render_git_view(
     } else {
         canvas.draw_text_clipped(
             font,
-            "Scanning local repositories...",
+            "Scanning configured directories...",
             FontStyle::Regular,
             fs(14.5),
             content_x,
@@ -173,8 +228,261 @@ pub(crate) fn render_git_view(
         );
     }
 
+    // ── Optional Scan Directories manager panel ─────────────────────────────
+    let mut bar_y = sub_y + sc(14);
+    if let Some(ref form) = gv.dirs_form {
+        let inner_x = content_x + 14;
+        let inner_w = content_w - 28;
+        let chip_h = sc(26).max(20);
+        let chip_gap = 6i32;
+
+        // Precompute chip wrapping so we know the exact card height.
+        let mut chip_layouts: Vec<(usize, String, i32, i32, i32, i32)> = Vec::new();
+        let mut cx_off = 0i32;
+        let mut cy_row = 0i32;
+        let x_btn_w = font.measure_text("×", fs(14.0)) + 12;
+        for (idx, raw) in gv.scan_roots.iter().enumerate() {
+            let expanded = crate::commands::expand_directory(raw);
+            let label = shorten_home(&expanded);
+            let label_w = font.measure_text(&label, fs(13.5));
+            let chip_w = (label_w + 16 + x_btn_w).min(inner_w);
+            if cx_off > 0 && cx_off + chip_w > inner_w {
+                cx_off = 0;
+                cy_row += 1;
+            }
+            chip_layouts.push((idx, label, cx_off, cy_row, chip_w, x_btn_w));
+            cx_off += chip_w + chip_gap;
+        }
+        let chip_rows = if gv.scan_roots.is_empty() { 1 } else { (cy_row + 1) as usize };
+        let chips_block_h = (chip_rows as i32) * (chip_h + 6) + 8;
+
+        let field_h = sc(36).max(26);
+        let form_btn_h = sc(30).max(22);
+        let err_h = if form.error.is_some() { sc(22) } else { 0 };
+        let form_h = sc(40) + field_h + sc(10) + form_btn_h + err_h + 14 + chips_block_h + 8;
+
+        canvas.fill_rounded_rect(content_x, bar_y, content_w, form_h, 10, theme.surface, 255);
+        canvas.stroke_rounded_rect(content_x, bar_y, content_w, form_h, 10, theme.accent, 220);
+
+        // Panel title + hint
+        canvas.draw_text_clipped(
+            font,
+            "SCAN DIRECTORIES",
+            FontStyle::Bold,
+            fs(16.0),
+            inner_x,
+            bar_y + sc(24),
+            inner_x + 260,
+            theme.accent,
+        );
+        let paste = if cfg!(target_os = "macos") { "Cmd+V" } else { "Ctrl+V" };
+        let fhint = format!("Tab complete dir  ·  {paste} paste  ·  Enter add  ·  Esc close");
+        let fhw = font.measure_text(&fhint, fs(13.5));
+        if content_w > fhw + 260 {
+            canvas.draw_text_clipped(
+                font,
+                &fhint,
+                FontStyle::Regular,
+                fs(13.5),
+                content_x + content_w - fhw - 14,
+                bar_y + sc(24),
+                content_x + content_w - 10,
+                theme.fg_muted,
+            );
+        }
+
+        // Input field
+        let field_y = bar_y + sc(36);
+        let field = Rect { x: inner_x, y: field_y, w: inner_w, h: field_h };
+        canvas.fill_rounded_rect(field.x, field.y, field.w, field.h, 6, theme.bg, 255);
+        canvas.stroke_rounded_rect(field.x, field.y, field.w, field.h, 6, theme.accent, 240);
+        let text_base = field.y + (field.h + (fs(16.0) * 0.72).round() as i32) / 2 - 1;
+        if form.dir_input.is_empty() {
+            canvas.draw_text_clipped(
+                font,
+                "~/StudioProjects or /path/to/projects",
+                FontStyle::Regular,
+                fs(15.5),
+                field.x + 10,
+                text_base,
+                field.x + field.w - 10,
+                theme.fg_muted,
+            );
+            if gv.cursor_blink_on {
+                canvas.fill_rect(
+                    field.x + 10,
+                    field.y + 6,
+                    2,
+                    (field_h - 12).max(12),
+                    theme.accent,
+                );
+            }
+        } else {
+            let max_text_w = (field.w - 24).max(1);
+            let (shown, cursor_px) = crate::ui::text_input::visible_slice_for_cursor(
+                form.dir_input,
+                form.dir_cursor,
+                font,
+                fs(16.0),
+                max_text_w,
+            );
+            canvas.draw_text_clipped(
+                font,
+                shown,
+                FontStyle::Regular,
+                fs(16.0),
+                field.x + 10,
+                text_base,
+                field.x + field.w - 10,
+                theme.fg,
+            );
+            if gv.cursor_blink_on {
+                canvas.fill_rect(
+                    (field.x + 10 + cursor_px).min(field.x + field.w - 6),
+                    field.y + 6,
+                    2,
+                    (field_h - 12).max(12),
+                    theme.accent,
+                );
+            }
+        }
+        hit_zones.git_dir_form_field = Some(field);
+
+        // Validation status + buttons row
+        let row_y = field_y + field_h + sc(10);
+        let row_base = row_y + (form_btn_h + (fs(14.5) * 0.72).round() as i32) / 2 - 1;
+
+        let mut bx = content_x + content_w - 14;
+        let done_w = font.measure_text("Done", fs(15.0)) + 20;
+        bx -= done_w;
+        let done_r = Rect { x: bx, y: row_y, w: done_w, h: form_btn_h };
+        canvas.fill_rounded_rect(done_r.x, done_r.y, done_r.w, done_r.h, 6, theme.surface_alt, 255);
+        canvas.stroke_rounded_rect(done_r.x, done_r.y, done_r.w, done_r.h, 6, theme.border, 200);
+        canvas.draw_text_clipped(
+            font,
+            "Done",
+            FontStyle::Bold,
+            fs(15.0),
+            done_r.x + 10,
+            row_base,
+            done_r.x + done_r.w - 4,
+            theme.fg_muted,
+        );
+        hit_zones.git_dir_form_close_btn = Some(done_r);
+
+        let add_lbl = "+ Add";
+        let add_w = font.measure_text(add_lbl, fs(15.0)) + 20;
+        bx -= add_w + 8;
+        let add_r = Rect { x: bx, y: row_y, w: add_w, h: form_btn_h };
+        canvas.fill_rounded_rect(add_r.x, add_r.y, add_r.w, add_r.h, 6, theme.accent_soft, 255);
+        canvas.stroke_rounded_rect(add_r.x, add_r.y, add_r.w, add_r.h, 6, theme.success, 210);
+        canvas.draw_text_clipped(
+            font,
+            add_lbl,
+            FontStyle::Bold,
+            fs(15.0),
+            add_r.x + 10,
+            row_base,
+            add_r.x + add_r.w - 4,
+            theme.success,
+        );
+        hit_zones.git_dir_form_add_btn = Some(add_r);
+
+        let (det, det_col) = if form.dir_input.trim().is_empty() {
+            (
+                "Type a directory path and press Enter to add it (Tab autocompletes)".to_string(),
+                theme.fg_muted,
+            )
+        } else if form.dir_exists {
+            ("✔ Directory exists".to_string(), theme.success)
+        } else {
+            ("✖ Directory does not exist".to_string(), theme.danger)
+        };
+        canvas.draw_text_clipped(
+            font,
+            &det,
+            FontStyle::Regular,
+            fs(14.5),
+            inner_x,
+            row_base,
+            bx - 12,
+            det_col,
+        );
+
+        let mut next_y = row_y + form_btn_h;
+        if let Some(err) = form.error {
+            canvas.draw_text_clipped(
+                font,
+                err,
+                FontStyle::Bold,
+                fs(14.0),
+                inner_x,
+                next_y + sc(18),
+                content_x + content_w - 14,
+                theme.danger,
+            );
+            next_y += err_h;
+        }
+
+        // Divider + configured directory chips
+        let div_y = next_y + 8;
+        canvas.fill_rect(inner_x, div_y, inner_w, 1, theme.border);
+        let chips_y = div_y + 8;
+
+        if gv.scan_roots.is_empty() {
+            canvas.draw_text_clipped(
+                font,
+                "No directories configured yet. Only directories listed here will be scanned.",
+                FontStyle::Italic,
+                fs(14.0),
+                inner_x,
+                chips_y + sc(16),
+                inner_x + inner_w,
+                theme.fg_muted,
+            );
+        } else {
+            for (idx, label, cx_off, row_idx, chip_w, xw) in chip_layouts {
+                let chip_x = inner_x + cx_off;
+                let chip_y = chips_y + row_idx * (chip_h + 6);
+                let chip_r = Rect { x: chip_x, y: chip_y, w: chip_w, h: chip_h };
+                canvas.fill_rounded_rect(chip_r.x, chip_r.y, chip_r.w, chip_r.h, 6, theme.surface_alt, 255);
+                canvas.stroke_rounded_rect(chip_r.x, chip_r.y, chip_r.w, chip_r.h, 6, theme.border, 200);
+
+                let chip_base = chip_y + (chip_h + (fs(13.5) * 0.72).round() as i32) / 2 - 1;
+                let x_rect = Rect {
+                    x: chip_r.x + chip_r.w - xw,
+                    y: chip_r.y,
+                    w: xw,
+                    h: chip_r.h,
+                };
+                canvas.draw_text_clipped(
+                    font,
+                    &label,
+                    FontStyle::Regular,
+                    fs(13.5),
+                    chip_r.x + 8,
+                    chip_base,
+                    x_rect.x - 2,
+                    theme.fg,
+                );
+                canvas.draw_text_clipped(
+                    font,
+                    "×",
+                    FontStyle::Bold,
+                    fs(14.5),
+                    x_rect.x + 4,
+                    chip_base,
+                    x_rect.x + x_rect.w,
+                    theme.danger,
+                );
+                hit_zones.git_dir_remove_btns.push((idx, x_rect));
+            }
+        }
+
+        bar_y += form_h + 12;
+    }
+
     // ── Toolbar row: Search box + Filter pills + Sort pills ────────────────
-    let bar_y = sub_y + sc(14);
     let bar_h = sc(32).max(24);
     let bar_base = bar_y + (bar_h + (fs(15.0) * 0.72).round() as i32) / 2 - 1;
 
@@ -336,21 +644,69 @@ pub(crate) fn render_git_view(
     };
 
     if gv.visible.is_empty() {
-        let msg = if snap.repos.is_empty() {
-            "No git repositories found. Add git_scan_roots in config.toml or open a repo tab."
+        if gv.scan_roots.is_empty() {
+            canvas.draw_text_clipped(
+                font,
+                "No search directories configured.",
+                FontStyle::Bold,
+                fs(16.0),
+                list_rect.x + 18,
+                list_rect.y + 36,
+                list_rect.x + list_rect.w - 18,
+                theme.fg,
+            );
+            canvas.draw_text_clipped(
+                font,
+                "Add the folders you want to scan instead of searching all directories.",
+                FontStyle::Regular,
+                fs(14.5),
+                list_rect.x + 18,
+                list_rect.y + 36 + sc(26),
+                list_rect.x + list_rect.w - 18,
+                theme.fg_muted,
+            );
+            if gv.dirs_form.is_none() {
+                let cta_lbl = "+ Add Directory (Alt+D)";
+                let cta_w = font.measure_text(cta_lbl, fs(15.0)) + 24;
+                let cta_h = sc(34).max(26);
+                let cta_r = Rect {
+                    x: list_rect.x + 18,
+                    y: list_rect.y + 36 + sc(42),
+                    w: cta_w,
+                    h: cta_h,
+                };
+                canvas.fill_rounded_rect(cta_r.x, cta_r.y, cta_r.w, cta_r.h, 6, theme.accent_soft, 255);
+                canvas.stroke_rounded_rect(cta_r.x, cta_r.y, cta_r.w, cta_r.h, 6, theme.accent, 220);
+                let cta_base = cta_r.y + (cta_r.h + (fs(15.0) * 0.72).round() as i32) / 2 - 1;
+                canvas.draw_text_clipped(
+                    font,
+                    cta_lbl,
+                    FontStyle::Bold,
+                    fs(15.0),
+                    cta_r.x + 12,
+                    cta_base,
+                    cta_r.x + cta_r.w - 6,
+                    theme.accent,
+                );
+                hit_zones.git_empty_add_dir_btn = Some(cta_r);
+            }
         } else {
-            "No repositories match the current filter."
-        };
-        canvas.draw_text_clipped(
-            font,
-            msg,
-            FontStyle::Regular,
-            fs(15.5),
-            list_rect.x + 18,
-            list_rect.y + 38,
-            list_rect.x + list_rect.w - 18,
-            theme.fg_muted,
-        );
+            let msg = if snap.repos.is_empty() {
+                "No git repositories found in the configured directories."
+            } else {
+                "No repositories match the current filter."
+            };
+            canvas.draw_text_clipped(
+                font,
+                msg,
+                FontStyle::Regular,
+                fs(15.5),
+                list_rect.x + 18,
+                list_rect.y + 38,
+                list_rect.x + list_rect.w - 18,
+                theme.fg_muted,
+            );
+        }
     } else {
         let start = gv.scroll.min(gv.visible.len().saturating_sub(1));
         let end = (start + max_rows).min(gv.visible.len());
@@ -601,7 +957,7 @@ pub(crate) fn render_git_view(
 
     // ── Footer hint bar ────────────────────────────────────────────────────
     let foot_y = content_bottom - 4;
-    let hints = "Enter: Open Tab  ·  Alt+F: Fetch  ·  Alt+P: Pull  ·  Alt+O: GitHub  ·  Tab: Filter  ·  Alt+S: Sort  ·  Esc: Close";
+    let hints = "Enter: Open Tab  ·  Alt+D: Dirs  ·  Alt+F: Fetch  ·  Alt+P: Pull  ·  Alt+O: GitHub  ·  Tab: Filter  ·  Alt+S: Sort  ·  Esc: Close";
     canvas.draw_text_clipped(
         font,
         hints,

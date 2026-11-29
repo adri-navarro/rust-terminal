@@ -10,24 +10,6 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DEFAULT_ROOT_CANDIDATES: &[&str] = &[
-    "StudioProjects",
-    "AndroidStudioProjects",
-    "IdeaProjects",
-    "WebstormProjects",
-    "Projects",
-    "Developer",
-    "Code",
-    "GitHub",
-    "workspace",
-    "Workspace",
-    "repos",
-    "dev",
-    "work",
-    "src",
-    "git",
-];
-
 const PROJECT_MARKERS: &[(&str, &str)] = &[
     ("Cargo.toml", "Rust"),
     ("package.json", "Node.js"),
@@ -130,55 +112,24 @@ fn gh_bin() -> Option<String> {
     None
 }
 
-/// Resolve the directories to scan for Git repositories.
+/// Resolve the configured directories to scan for Git repositories.
+///
+/// Only directories explicitly listed in `configured` are returned; when empty,
+/// no directories are scanned.
 pub fn discover_roots(configured: &[String]) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
-    if !configured.is_empty() {
-        for raw in configured {
-            let p = expand_tilde(raw);
-            if p.is_dir() {
-                let canon = fs::canonicalize(&p).unwrap_or(p);
-                if seen.insert(canon.clone()) {
-                    roots.push(canon);
-                }
-            }
+    for raw in configured {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
         }
-        return roots;
-    }
-
-    if let Some(home) = dirs::home_dir() {
-        for candidate in DEFAULT_ROOT_CANDIDATES {
-            let p = home.join(candidate);
-            if p.is_dir() {
-                let canon = fs::canonicalize(&p).unwrap_or(p);
-                if seen.insert(canon.clone()) {
-                    roots.push(canon);
-                }
-            }
-        }
-        // Also auto-discover top-level directories in $HOME with "project" or "repo" in their name
-        // (e.g. personal-projects, laravel-projects, projects-to-review).
-        if let Ok(entries) = fs::read_dir(&home) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
-                    continue;
-                };
-                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                let lower = name.to_ascii_lowercase();
-                if lower.contains("project") || lower.contains("repo") {
-                    let canon = fs::canonicalize(&path).unwrap_or(path);
-                    if seen.insert(canon.clone()) {
-                        roots.push(canon);
-                    }
-                }
+        let p = expand_tilde(trimmed);
+        if p.is_dir() {
+            let canon = fs::canonicalize(&p).unwrap_or(p);
+            if seen.insert(canon.clone()) {
+                roots.push(canon);
             }
         }
     }
@@ -244,22 +195,6 @@ fn collect_repos_in_dir(
         }
         collect_repos_in_dir(&path, depth + 1, max_depth, out, seen);
     }
-}
-
-fn find_git_toplevel(git: &str, dir: &Path) -> Option<PathBuf> {
-    let out = Command::new(git)
-        .args(["-C", &dir.to_string_lossy(), "rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        return None;
-    }
-    let p = PathBuf::from(s);
-    Some(fs::canonicalize(&p).unwrap_or(p))
 }
 
 fn inspect_repo(git: &str, path: &Path) -> Option<RepoInfo> {
@@ -414,10 +349,9 @@ fn inspect_non_git_project(path: &Path) -> RepoInfo {
     }
 }
 
-/// Scan all discovered roots (plus active terminal tab CWDs) in parallel.
+/// Scan all configured root directories in parallel.
 pub fn scan_local_repos(
     configured_roots: &[String],
-    extra_cwds: &[PathBuf],
     previous_github: &HashMap<String, GithubRepoInfo>,
 ) -> GitSnapshot {
     let git = git_bin();
@@ -427,13 +361,6 @@ pub fn scan_local_repos(
 
     for root in &roots {
         collect_repos_in_dir(root, 0, 2, &mut repo_paths, &mut seen);
-    }
-    for cwd in extra_cwds {
-        if let Some(top) = find_git_toplevel(&git, cwd) {
-            if seen.insert(top.clone()) {
-                repo_paths.push((top, true));
-            }
-        }
     }
 
     let worker_count = repo_paths.len().clamp(1, 8);
@@ -824,5 +751,27 @@ pub fn git_fetch_all(paths: &[PathBuf]) -> GitActionResult {
             ok: false,
             message: format!("Fetched {ok} repos ({fail} failed)"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discover_roots_returns_empty_when_unconfigured() {
+        assert!(discover_roots(&[]).is_empty());
+        assert!(discover_roots(&["   ".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn discover_roots_returns_only_configured_existing_dirs_deduped() {
+        let tmp = std::env::temp_dir();
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let missing = "/nonexistent-rust-terminal-git-root-xyz".to_string();
+        let roots = discover_roots(&[tmp_str.clone(), tmp_str, missing]);
+        assert_eq!(roots.len(), 1);
+        let expected = fs::canonicalize(&tmp).unwrap_or(tmp);
+        assert_eq!(roots[0], expected);
     }
 }

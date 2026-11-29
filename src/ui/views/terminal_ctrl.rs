@@ -142,6 +142,25 @@ impl TerminalApp {
             }
             return;
         }
+        if self.git.open {
+            if let Some(ref mut form) = self.git.dirs_form {
+                let clean = text.replace(['\r', '\n'], "");
+                if form.dir_input.insert_filtered(&clean) {
+                    form.error = None;
+                }
+            } else {
+                let clean = text.replace(['\r', '\n'], " ");
+                if self.git.query.insert_filtered(&clean) {
+                    self.git.selected = 0;
+                    self.git.scroll = 0;
+                    self.git.recompute_visible(None);
+                }
+            }
+            self.last_input = Instant::now();
+            self.cursor_blink_on = true;
+            self.request_redraw();
+            return;
+        }
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.selection = None;
             let bracketed = tab

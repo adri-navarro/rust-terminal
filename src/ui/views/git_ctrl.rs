@@ -1,17 +1,26 @@
 //! Git & GitHub Projects tab state, keyboard controller, and click handler.
 
+use crate::commands::expand_directory;
+use crate::docker::complete_directory;
 use crate::git::{
     GitFilter, GitSnapshot, GitSort, GithubRepoInfo, RepoInfo, enrich_github_info, git_fetch,
     git_fetch_all, git_init, git_pull, scan_local_repos,
 };
 use crate::ui::app::{TerminalApp, UserEvent};
+use crate::ui::key_encoding::matches_shortcut_key;
 use crate::ui::text_input::TextInput;
 use crate::ui::widgets::text_input_key::{TextInputOutcome, apply_text_input_key};
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+
+pub(crate) struct GitDirsFormState {
+    pub(crate) dir_input: TextInput,
+    pub(crate) error: Option<String>,
+}
 
 pub(crate) struct GitTabState {
     pub(crate) open: bool,
@@ -27,6 +36,7 @@ pub(crate) struct GitTabState {
     pub(crate) scroll: usize,
     pub(crate) last_scan: Option<Instant>,
     pub(crate) last_row_click: Option<(usize, Instant)>,
+    pub(crate) dirs_form: Option<GitDirsFormState>,
 }
 
 impl GitTabState {
@@ -45,6 +55,7 @@ impl GitTabState {
             scroll: 0,
             last_scan: None,
             last_row_click: None,
+            dirs_form: None,
         }
     }
 
@@ -113,16 +124,11 @@ impl TerminalApp {
         }
         self.git.scanning = true;
         let configured_roots = self.cfg.git_scan_roots.clone();
-        let extra_cwds: Vec<PathBuf> = self
-            .tabs
-            .iter()
-            .filter_map(|t| t.cwd_path())
-            .collect();
         let cached_gh = self.git.github_cache.clone();
         let proxy = self.proxy.clone();
 
         std::thread::spawn(move || {
-            let mut snap = scan_local_repos(&configured_roots, &extra_cwds, &cached_gh);
+            let mut snap = scan_local_repos(&configured_roots, &cached_gh);
             let slugs: Vec<String> = snap
                 .repos
                 .iter()
@@ -142,6 +148,73 @@ impl TerminalApp {
             }
         });
         self.request_redraw();
+    }
+
+    pub(crate) fn open_git_dirs_form(&mut self) {
+        if self.git.dirs_form.is_none() {
+            self.git.dirs_form = Some(GitDirsFormState {
+                dir_input: TextInput::new(),
+                error: None,
+            });
+        }
+        self.last_input = Instant::now();
+        self.cursor_blink_on = true;
+        self.request_redraw();
+    }
+
+    pub(crate) fn close_git_dirs_form(&mut self) {
+        if self.git.dirs_form.take().is_some() {
+            self.request_redraw();
+        }
+    }
+
+    pub(crate) fn toggle_git_dirs_form(&mut self) {
+        if self.git.dirs_form.is_some() {
+            self.close_git_dirs_form();
+        } else {
+            self.open_git_dirs_form();
+        }
+    }
+
+    pub(crate) fn submit_git_dir_form(&mut self) {
+        let Some(ref mut form) = self.git.dirs_form else {
+            return;
+        };
+        let raw = form.dir_input.as_str().trim().to_string();
+        let resolved = expand_directory(&raw);
+        if raw.is_empty() || !resolved.is_dir() {
+            form.error = Some(format!("Directory does not exist: {}", resolved.display()));
+            self.request_redraw();
+            return;
+        }
+        let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
+        let duplicate = self.cfg.git_scan_roots.iter().any(|existing| {
+            let ep = expand_directory(existing);
+            fs::canonicalize(&ep).unwrap_or(ep) == canon
+        });
+        if duplicate {
+            form.error = Some("Directory is already in the scan list.".to_string());
+            self.request_redraw();
+            return;
+        }
+        form.dir_input.clear();
+        form.error = None;
+        self.cfg.git_scan_roots.push(raw);
+        let _ = self.cfg.save();
+        self.show_toast("Scan directory added");
+        self.git.scanning = false;
+        self.trigger_git_scan(true);
+    }
+
+    pub(crate) fn remove_git_scan_root(&mut self, index: usize) {
+        if index >= self.cfg.git_scan_roots.len() {
+            return;
+        }
+        self.cfg.git_scan_roots.remove(index);
+        let _ = self.cfg.save();
+        self.show_toast("Scan directory removed");
+        self.git.scanning = false;
+        self.trigger_git_scan(true);
     }
 
     pub(crate) fn git_open_selected_in_tab(&mut self) {
@@ -260,6 +333,37 @@ impl TerminalApp {
     }
 
     pub(crate) fn handle_git_click(&mut self, px: f64, py: f64) -> bool {
+        if let Some(r) = self.hit_zones.git_dirs_btn {
+            if r.contains(px, py) {
+                self.toggle_git_dirs_form();
+                return true;
+            }
+        }
+        if let Some(r) = self.hit_zones.git_empty_add_dir_btn {
+            if r.contains(px, py) {
+                self.open_git_dirs_form();
+                return true;
+            }
+        }
+        if let Some(r) = self.hit_zones.git_dir_form_add_btn {
+            if r.contains(px, py) {
+                self.submit_git_dir_form();
+                return true;
+            }
+        }
+        if let Some(r) = self.hit_zones.git_dir_form_close_btn {
+            if r.contains(px, py) {
+                self.close_git_dirs_form();
+                return true;
+            }
+        }
+        let dir_removes = self.hit_zones.git_dir_remove_btns.clone();
+        for (idx, r) in dir_removes {
+            if r.contains(px, py) {
+                self.remove_git_scan_root(idx);
+                return true;
+            }
+        }
         if let Some(r) = self.hit_zones.git_refresh_btn {
             if r.contains(px, py) {
                 self.trigger_git_scan(true);
@@ -385,6 +489,61 @@ impl TerminalApp {
             return;
         }
 
+        // When Scan Directories form is open, route keys to it
+        if self.git.dirs_form.is_some() {
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    self.close_git_dirs_form();
+                }
+                Key::Named(NamedKey::Tab) => {
+                    if let Some(ref mut form) = self.git.dirs_form {
+                        if let Some(completed) = complete_directory(form.dir_input.as_str()) {
+                            form.dir_input.set(completed);
+                            form.error = None;
+                        }
+                    }
+                    self.last_input = Instant::now();
+                    self.cursor_blink_on = true;
+                    self.request_redraw();
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.submit_git_dir_form();
+                }
+                _ if cmd
+                    && !alt
+                    && matches_shortcut_key(key, physical_key, 'v', KeyCode::KeyV) =>
+                {
+                    self.paste_clipboard();
+                }
+                _ => {
+                    let super_held = self.super_held();
+                    let outcome = self.git.dirs_form.as_mut().map_or(
+                        TextInputOutcome::Unhandled,
+                        |form| {
+                            let res = apply_text_input_key(
+                                &mut form.dir_input,
+                                key,
+                                text,
+                                ctrl,
+                                alt,
+                                super_held,
+                            );
+                            if res == TextInputOutcome::Edited {
+                                form.error = None;
+                            }
+                            res
+                        },
+                    );
+                    if outcome != TextInputOutcome::Unhandled {
+                        self.last_input = Instant::now();
+                        self.cursor_blink_on = true;
+                        self.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+
         let page_rows = self.hit_zones.git_page_rows.max(1);
 
         match key {
@@ -465,10 +624,18 @@ impl TerminalApp {
                     self.reload_config();
                     return;
                 }
+                "v" => {
+                    self.paste_clipboard();
+                    return;
+                }
                 _ => {}
             },
             Key::Character(c) if alt && !ctrl && !self.super_held() => {
                 match c.to_ascii_lowercase().as_str() {
+                    "d" => {
+                        self.toggle_git_dirs_form();
+                        return;
+                    }
                     "r" => {
                         self.trigger_git_scan(true);
                         self.show_toast("Refreshing Git & GitHub status...");

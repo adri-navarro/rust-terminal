@@ -10,9 +10,9 @@ use crate::ui::docker_view::{DockerFocus, DockerFormView, DockerViewState};
 use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
 use crate::ui::key_encoding::{encode_mouse_wheel, matches_configured_shortcut};
 use crate::ui::renderer::{
-    CommandFormField, CommandFormView, CommandsViewState, GitViewState, HistoryPaletteView,
-    MonitorViewState, SearchBarView, SettingsViewState, TabBarHitZones, TabSummary, UsageViewState,
-    UtilButton, render_frame, top_reserved, viewport_bounds,
+    CommandFormField, CommandFormView, CommandsViewState, GitDirsFormView, GitViewState,
+    HistoryPaletteView, MonitorViewState, SearchBarView, SettingsViewState, TabBarHitZones,
+    TabSummary, UsageViewState, UtilButton, render_frame, top_reserved, viewport_bounds,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::views::commands_ctrl::{CommandFormMode, CommandsTabState};
@@ -912,6 +912,10 @@ impl TerminalApp {
         } else {
             None
         };
+        let git_dir_exists = self.git.dirs_form.as_ref().is_some_and(|f| {
+            let trimmed = f.dir_input.as_str().trim();
+            !trimmed.is_empty() && expand_directory(trimmed).is_dir()
+        });
         let git_view = if self.git.open {
             Some(GitViewState {
                 snapshot: self.git.snapshot.as_ref(),
@@ -925,6 +929,13 @@ impl TerminalApp {
                 selected: self.git.selected,
                 scroll: self.git.scroll,
                 cursor_blink_on: cursor_on,
+                scan_roots: &self.cfg.git_scan_roots,
+                dirs_form: self.git.dirs_form.as_ref().map(|f| GitDirsFormView {
+                    dir_input: f.dir_input.as_str(),
+                    dir_cursor: f.dir_input.cursor(),
+                    dir_exists: git_dir_exists,
+                    error: f.error.as_deref(),
+                }),
             })
         } else {
             None

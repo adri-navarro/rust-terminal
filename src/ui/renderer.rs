@@ -101,6 +101,13 @@ pub struct MonitorViewState<'a> {
     pub visible: &'a [usize],
 }
 
+pub struct GitDirsFormView<'a> {
+    pub dir_input: &'a str,
+    pub dir_cursor: usize,
+    pub dir_exists: bool,
+    pub error: Option<&'a str>,
+}
+
 pub struct GitViewState<'a> {
     pub snapshot: Option<&'a GitSnapshot>,
     pub scanning: bool,
@@ -113,6 +120,8 @@ pub struct GitViewState<'a> {
     pub selected: usize,
     pub scroll: usize,
     pub cursor_blink_on: bool,
+    pub scan_roots: &'a [String],
+    pub dirs_form: Option<GitDirsFormView<'a>>,
 }
 
 pub struct TabSummary {
