@@ -200,6 +200,14 @@ fn complete_path(token: &str, cwd: &Path, dirs_and_execs_only: bool) -> Vec<Comp
         None => ("", token),
     };
 
+    if file_prefix == ".." {
+        return vec![CompletionItem {
+            label: "../".to_string(),
+            insert: format!("{dir_part}../"),
+            kind: CompletionKind::Dir,
+        }];
+    }
+
     let search_dir: PathBuf = if dir_part.is_empty() {
         cwd.to_path_buf()
     } else if let Some(rest) = dir_part.strip_prefix("~/") {

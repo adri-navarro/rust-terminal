@@ -79,6 +79,34 @@ fn test_completer_builtins_and_lcp() {
 }
 
 #[test]
+fn test_completer_dotdot_appends_slash() {
+    let mut completer = Completer::new();
+    let aliases = HashMap::new();
+
+    // Bare ".." in command position
+    let (start, items) = completer.complete("..", 2, Path::new("."), &aliases);
+    assert_eq!(start, 0);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].insert, "../");
+    assert_eq!(items[0].label, "../");
+    assert_eq!(items[0].kind, CompletionKind::Dir);
+
+    // Argument position: "cd .."
+    let (start, items) = completer.complete("cd ..", 5, Path::new("."), &aliases);
+    assert_eq!(start, 3);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].insert, "../");
+    assert_eq!(items[0].kind, CompletionKind::Dir);
+
+    // Chained parent traversal: "cd ../.."
+    let (start, items) = completer.complete("cd ../..", 8, Path::new("."), &aliases);
+    assert_eq!(start, 3);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].insert, "../../");
+    assert_eq!(items[0].kind, CompletionKind::Dir);
+}
+
+#[test]
 fn test_terminal_grid_vte_sgr_and_osc777() {
     let mut grid = TerminalGrid::new(40, 10, 100);
     let mut parser = vte::Parser::new();
