@@ -1,18 +1,26 @@
 //! Window lifecycle, `winit` event loop, and view routing.
 
+use crate::agents::{
+    AgentEntry, AgentSource, AgentStatus, TabProbeInput, scan_agents, shorten_cwd, stop_agent_pid,
+};
 use crate::commands::{CommandEvent, expand_directory};
 use crate::config::{Config, Theme};
 use crate::docker::{CONTAINER_JOB_ID, ComposeAction, DockerEvent, RunningContainer, find_compose_file, reselect};
 use crate::git::{GitActionResult, GitSnapshot, GithubRepoInfo};
 use crate::history::HistoryStore;
 use crate::terminal::TerminalTab;
+use crate::terminal::grid::ClickTarget;
+use crate::ui::chrome::agents_sidebar::{
+    AgentsSidebarState, AgentsSidebarView, clamp_sidebar_width,
+};
 use crate::ui::docker_view::{DockerFocus, DockerFormView, DockerViewState};
 use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
 use crate::ui::key_encoding::{encode_mouse_wheel, matches_configured_shortcut};
 use crate::ui::renderer::{
     CommandFormField, CommandFormView, CommandsViewState, GitDirsFormView, GitViewState,
-    HistoryPaletteView, MonitorViewState, SearchBarView, SettingsViewState, TabBarHitZones,
-    TabSummary, UsageViewState, UtilButton, render_frame, top_reserved, viewport_bounds,
+    HistoryPaletteView, HoveredLinkView, MonitorViewState, STATUS_BAR_H, SearchBarView,
+    SettingsViewState, TabBarHitZones, TabSummary, UsageViewState, UtilButton, render_frame,
+    top_reserved, viewport_bounds,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::views::commands_ctrl::{CommandFormMode, CommandsTabState};
@@ -60,6 +68,16 @@ pub enum UserEvent {
         info: std::collections::HashMap<String, GithubRepoInfo>,
     },
     GitActionFinished(GitActionResult),
+    AgentsUpdated(Vec<AgentEntry>),
+    AgentStopped {
+        pid: u32,
+        name: String,
+        result: Result<(), String>,
+    },
+    WaitingAgentsStopped {
+        stopped_pids: Vec<u32>,
+        failed: Vec<(u32, String, String)>,
+    },
 }
 
 
@@ -104,9 +122,15 @@ pub(crate) struct TerminalApp {
     pub(crate) settings: SettingsTabState,
     pub(crate) docker: DockerTabState,
     pub(crate) git: GitTabState,
+    pub(crate) agents_sidebar: AgentsSidebarState,
+    pub(crate) resizing_agents_sidebar: bool,
+    pub(crate) hovered_agents_resize: bool,
     pub(crate) toast: Option<(String, Instant)>,
 
-    pub(crate) hovered_link: Option<(usize, usize, usize, String)>,
+    pub(crate) hovered_link: Option<(usize, usize, usize, ClickTarget)>,
+    pub(crate) hovered_cell: Option<(usize, usize)>,
+    pub(crate) hovered_cwd_segment: Option<usize>,
+    pub(crate) hovered_armed: bool,
     pub(crate) scroll_pixel_accum: f64,
     pub(crate) tab_rename: Option<(usize, TextInput)>,
     pub(crate) tab_last_click: Option<(usize, Instant)>,
@@ -177,8 +201,14 @@ impl TerminalApp {
             settings: SettingsTabState::new(),
             docker: DockerTabState::new(),
             git: GitTabState::new(),
+            agents_sidebar: AgentsSidebarState::new(),
+            resizing_agents_sidebar: false,
+            hovered_agents_resize: false,
             toast: None,
             hovered_link: None,
+            hovered_cell: None,
+            hovered_cwd_segment: None,
+            hovered_armed: false,
             scroll_pixel_accum: 0.0,
             tab_rename: None,
             tab_last_click: None,
@@ -239,6 +269,9 @@ impl TerminalApp {
         }
         self.pending_close_tab = None;
         self.hovered_link = None;
+        self.hovered_cell = None;
+        self.hovered_cwd_segment = None;
+        self.hovered_armed = false;
         if self.search.open {
             self.refresh_search(true);
         }
@@ -321,31 +354,155 @@ impl TerminalApp {
             && !self.git.open
     }
 
+    pub(crate) fn is_target_armed(&self, target: &ClickTarget) -> bool {
+        match target {
+            ClickTarget::Directory(_) => self.cmd_or_ctrl() || self.modifiers.alt_key(),
+            ClickTarget::Url(_) | ClickTarget::File(_) => self.cmd_or_ctrl(),
+        }
+    }
+
     pub(crate) fn update_hovered_link(&mut self) {
-        let new_link = if self.cmd_or_ctrl() && self.is_terminal_visible() {
-            let (px, py) = self.cursor_pos;
-            self.pixel_to_cell(px, py).and_then(|(row, col)| {
-                let tab = self.tabs.get(self.active_tab)?;
-                let g = tab.grid.lock().ok()?;
-                let (s, e, url) = g.url_at(row, col)?;
-                Some((row, s, e, url))
-            })
+        let (px, py) = self.cursor_pos;
+
+        // Check status bar CWD breadcrumb hover first.
+        let new_cwd_seg = if self.cfg.show_status_bar
+            && !self.palette.open
+            && (py as usize) >= self.win_h.saturating_sub(STATUS_BAR_H)
+        {
+            self.hit_zones
+                .status_cwd_segments
+                .iter()
+                .position(|(_, r)| r.contains(px, py))
         } else {
             None
         };
-        if new_link != self.hovered_link {
-            let is_link = new_link.is_some();
-            self.hovered_link = new_link;
-            if let Some(ref win) = self.window {
-                win.set_cursor(if is_link {
-                    CursorIcon::Pointer
-                } else {
-                    CursorIcon::Default
-                });
+
+        let new_link = if new_cwd_seg.is_none() && self.is_terminal_visible() {
+            let cell = self.pixel_to_cell(px, py);
+            if cell != self.hovered_cell {
+                self.hovered_cell = cell;
+                cell.and_then(|(row, col)| {
+                    let tab = self.tabs.get(self.active_tab)?;
+                    let cwd = tab.cwd_path();
+                    let g = tab.grid.lock().ok()?;
+                    let (s, e, target) = g.link_or_path_at(row, col, cwd.as_deref())?;
+                    Some((row, s, e, target))
+                })
+            } else {
+                self.hovered_link.clone()
             }
+        } else {
+            self.hovered_cell = None;
+            None
+        };
+
+        let new_armed = new_cwd_seg.is_some()
+            || new_link
+                .as_ref()
+                .is_some_and(|(_, _, _, target)| self.is_target_armed(target));
+
+        let changed = new_link != self.hovered_link
+            || new_cwd_seg != self.hovered_cwd_segment
+            || new_armed != self.hovered_armed;
+
+        if changed {
+            if new_armed != self.hovered_armed
+                && !self.resizing_agents_sidebar
+                && !self.hovered_agents_resize
+            {
+                if let Some(ref win) = self.window {
+                    win.set_cursor(if new_armed {
+                        CursorIcon::Pointer
+                    } else {
+                        CursorIcon::Default
+                    });
+                }
+            }
+            self.hovered_link = new_link;
+            self.hovered_cwd_segment = new_cwd_seg;
+            self.hovered_armed = new_armed;
             self.request_redraw();
         }
     }
+
+    pub(crate) fn open_path(&mut self, path: &std::path::Path) {
+        #[cfg(target_os = "macos")]
+        let prog = "open";
+        #[cfg(not(target_os = "macos"))]
+        let prog = "xdg-open";
+
+        match Command::new(prog)
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                let short = truncate_tail(&path.to_string_lossy(), 48);
+                self.show_toast(format!("Opened {short}"));
+            }
+            Err(e) => {
+                self.show_toast(format!("Failed to open path: {e}"));
+            }
+        }
+    }
+
+    pub(crate) fn cd_to_path(&mut self, path: &std::path::Path) {
+        let cmd = format!("cd {}\r", shell_escape_path(path));
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if let Ok(mut g) = tab.grid.lock() {
+                g.reset_scroll();
+            }
+            tab.write_bytes(cmd.as_bytes());
+        }
+        self.hovered_cell = None;
+        self.last_input = Instant::now();
+        self.cursor_blink_on = true;
+        let short = truncate_tail(&path.to_string_lossy(), 48);
+        self.show_toast(format!("cd {short}"));
+        self.request_redraw();
+    }
+}
+
+fn hover_action_hint(
+    hovered_cwd_segment: Option<usize>,
+    hovered_target: Option<&ClickTarget>,
+    is_alt_screen: bool,
+) -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    const DIR_HINT: &str = "⌘+click to cd  ·  ⌥+click to reveal";
+    #[cfg(not(target_os = "macos"))]
+    const DIR_HINT: &str = "Ctrl+click to cd  ·  Alt+click to reveal";
+
+    #[cfg(target_os = "macos")]
+    const DIR_ALT_HINT: &str = "⌘+click to reveal";
+    #[cfg(not(target_os = "macos"))]
+    const DIR_ALT_HINT: &str = "Ctrl+click to reveal";
+
+    #[cfg(target_os = "macos")]
+    const OPEN_HINT: &str = "⌘+click to open";
+    #[cfg(not(target_os = "macos"))]
+    const OPEN_HINT: &str = "Ctrl+click to open";
+
+    #[cfg(target_os = "macos")]
+    const CWD_HINT: &str = "Click to cd  ·  ⌥+click to reveal";
+    #[cfg(not(target_os = "macos"))]
+    const CWD_HINT: &str = "Click to cd  ·  Alt+click to reveal";
+
+    if hovered_cwd_segment.is_some() {
+        return Some(if is_alt_screen { DIR_ALT_HINT } else { CWD_HINT });
+    }
+    match hovered_target {
+        Some(ClickTarget::Directory(_)) => {
+            Some(if is_alt_screen { DIR_ALT_HINT } else { DIR_HINT })
+        }
+        Some(ClickTarget::Url(_) | ClickTarget::File(_)) => Some(OPEN_HINT),
+        None => None,
+    }
+}
+
+impl TerminalApp {
 
     pub(crate) fn open_url(&mut self, url: &str) {
         #[cfg(target_os = "macos")]
@@ -449,6 +606,7 @@ impl TerminalApp {
     pub(crate) fn util_button_at(&self, px: f64, py: f64) -> Option<UtilButton> {
         let z = &self.hit_zones;
         [
+            (UtilButton::AgentsSidebar, z.agents_sidebar_btn),
             (UtilButton::Settings, z.settings_btn),
             (UtilButton::Usage, z.usage_btn),
             (UtilButton::Monitor, z.monitor_btn),
@@ -530,7 +688,7 @@ impl TerminalApp {
                 .map(|t| t.elapsed() >= Duration::from_secs(5))
                 .unwrap_or(true);
             if self.usage.report.is_none() || stale {
-                self.trigger_usage_scan();
+                self.trigger_usage_scan(false);
             }
         }
         self.request_redraw();
@@ -614,6 +772,132 @@ impl TerminalApp {
         self.request_redraw();
     }
 
+    pub(crate) fn toggle_agents_sidebar(&mut self) {
+        self.cfg.show_agents_sidebar = !self.cfg.show_agents_sidebar;
+        let _ = self.cfg.save();
+        if self.cfg.show_agents_sidebar {
+            self.palette.open = false;
+            self.usage.open = false;
+            self.monitor.open = false;
+            self.commands.open = false;
+            self.settings.close();
+            self.docker.open = false;
+            self.git.open = false;
+            if !self.agents_sidebar.scanning {
+                self.trigger_agents_scan();
+            }
+        }
+        self.resize_all_tabs();
+        self.request_redraw();
+    }
+
+    pub(crate) fn trigger_agents_scan(&mut self) {
+        if self.agents_sidebar.scanning {
+            return;
+        }
+        self.agents_sidebar.scanning = true;
+        let probes: Vec<TabProbeInput> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let (title, cwd, screen_tail) = tab
+                    .grid
+                    .lock()
+                    .map(|g| {
+                        let t = tab.custom_title.clone().unwrap_or_else(|| g.title.clone());
+                        (t, g.cwd.clone(), g.screen_tail_text(8))
+                    })
+                    .unwrap_or_else(|_| {
+                        (
+                            tab.custom_title.clone().unwrap_or_default(),
+                            String::new(),
+                            String::new(),
+                        )
+                    });
+                TabProbeInput {
+                    tab_index: idx,
+                    title,
+                    cwd,
+                    shell_pid: tab.child_pid(),
+                    has_bell: tab.has_bell,
+                    last_output_elapsed_secs: tab.last_output_elapsed_secs(),
+                    screen_tail,
+                }
+            })
+            .collect();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let entries = scan_agents(&probes);
+            let _ = proxy.send_event(UserEvent::AgentsUpdated(entries));
+        });
+    }
+
+    pub(crate) fn stop_agent(&mut self, entry: AgentEntry) {
+        if !self.agents_sidebar.stopping_pids.insert(entry.pid) {
+            return;
+        }
+        self.show_toast(format!("Stopping {} (PID {})…", entry.name, entry.pid));
+        self.request_redraw();
+        let proxy = self.proxy.clone();
+        let pid = entry.pid;
+        let name = entry.name;
+        std::thread::spawn(move || {
+            let result = stop_agent_pid(pid);
+            let _ = proxy.send_event(UserEvent::AgentStopped { pid, name, result });
+        });
+    }
+
+    pub(crate) fn stop_all_waiting_agents(&mut self) {
+        let targets: Vec<(u32, String)> = self
+            .agents_sidebar
+            .entries
+            .iter()
+            .filter(|e| {
+                e.status == AgentStatus::Waiting
+                    && !self.agents_sidebar.stopping_pids.contains(&e.pid)
+            })
+            .map(|e| (e.pid, e.name.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for (pid, _) in &targets {
+            self.agents_sidebar.stopping_pids.insert(*pid);
+        }
+        let count = targets.len();
+        self.show_toast(format!(
+            "Stopping {count} waiting agent{}…",
+            if count == 1 { "" } else { "s" }
+        ));
+        self.request_redraw();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let mut stopped_pids = Vec::new();
+            let mut failed = Vec::new();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .into_iter()
+                    .map(|(pid, name)| {
+                        scope.spawn(move || (pid, name, stop_agent_pid(pid)))
+                    })
+                    .collect();
+                for h in handles {
+                    if let Ok((pid, name, res)) = h.join() {
+                        match res {
+                            Ok(()) => stopped_pids.push(pid),
+                            Err(e) => failed.push((pid, name, e)),
+                        }
+                    }
+                }
+            });
+            let _ = proxy.send_event(UserEvent::WaitingAgentsStopped {
+                stopped_pids,
+                failed,
+            });
+        });
+    }
+
 
     pub(crate) fn cmd_or_ctrl(&self) -> bool {
         if cfg!(target_os = "macos") {
@@ -669,6 +953,13 @@ impl TerminalApp {
             || (!ctrl && !alt && !shift && matches!(key, Key::Named(NamedKey::F6)))
         {
             self.toggle_settings_tab();
+            return true;
+        }
+
+        // Agents sidebar toggle: Cmd+B (macOS) / Ctrl+B (Linux)
+        if ctrl && !alt && !shift && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("b"))
+        {
+            self.toggle_agents_sidebar();
             return true;
         }
 
@@ -819,6 +1110,7 @@ impl TerminalApp {
             Some(UsageViewState {
                 report: self.usage.report.as_ref(),
                 scanning: self.usage.scanning,
+                manual_scanning: self.usage.manual_scanning,
                 range: self.usage.range,
                 scroll: self.usage.scroll,
             })
@@ -944,6 +1236,20 @@ impl TerminalApp {
         let docker_up = self.docker.manager.up_count();
         let docker_running = (docker_up > 0).then_some(docker_up);
         let git_dirty_count = self.git.dirty_count();
+        let agents_waiting_count = self.agents_sidebar.waiting_count();
+        let agents_sidebar_view = if self.cfg.show_agents_sidebar {
+            Some(AgentsSidebarView {
+                entries: &self.agents_sidebar.entries,
+                filter: self.agents_sidebar.filter,
+                scroll: self.agents_sidebar.scroll,
+                active_tab: self.active_tab,
+                scanning: self.agents_sidebar.scanning,
+                stopping_pids: &self.agents_sidebar.stopping_pids,
+                resize_highlight: self.resizing_agents_sidebar || self.hovered_agents_resize,
+            })
+        } else {
+            None
+        };
         let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
         let search_bar_view = if self.search.open {
             Some(SearchBarView {
@@ -967,13 +1273,24 @@ impl TerminalApp {
         } else {
             None
         };
-        let hovered_link_span = self.hovered_link.as_ref().map(|&(r, s, e, _)| (r, s, e));
+        let hovered_link_view = self.hovered_link.as_ref().map(|(r, s, e, target)| HoveredLinkView {
+            row: *r,
+            start_col: *s,
+            end_col: *e,
+            armed: self.hovered_armed,
+            is_dir: matches!(target, ClickTarget::Directory(_)),
+        });
         let renaming_tab = self
             .tab_rename
             .as_ref()
             .map(|(idx, inp)| (*idx, inp.as_str(), inp.cursor(), cursor_on));
 
         if let Ok(grid) = tab.grid.lock() {
+            let hover_hint = hover_action_hint(
+                self.hovered_cwd_segment,
+                self.hovered_link.as_ref().map(|(_, _, _, t)| t),
+                grid.is_alt_screen(),
+            );
             self.hit_zones = render_frame(
                 &mut buffer,
                 self.win_w,
@@ -987,7 +1304,9 @@ impl TerminalApp {
                 selection,
                 search_matches,
                 active_match,
-                hovered_link_span,
+                hovered_link_view,
+                self.hovered_cwd_segment,
+                hover_hint,
                 search_bar_view.as_ref(),
                 renaming_tab,
                 cursor_on,
@@ -1001,6 +1320,8 @@ impl TerminalApp {
                 active_commands_count,
                 docker_running,
                 git_dirty_count,
+                agents_sidebar_view.as_ref(),
+                agents_waiting_count,
                 toast_str,
                 self.hovered_util,
             );
@@ -1119,10 +1440,15 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         i += 1;
                     }
                 }
+                self.hovered_cell = None;
+                if self.hovered_link.is_some() {
+                    self.update_hovered_link();
+                }
                 self.request_redraw();
             }
             UserEvent::UsageUpdated(report) => {
                 self.usage.scanning = false;
+                self.usage.manual_scanning = false;
                 self.usage.report = Some(report);
                 self.usage.last_scan = Some(Instant::now());
                 if self.usage.open {
@@ -1244,6 +1570,65 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 self.show_toast(res.message);
                 self.trigger_git_scan(false);
             }
+            UserEvent::AgentsUpdated(entries) => {
+                self.agents_sidebar.scanning = false;
+                self.agents_sidebar.last_scan = Some(Instant::now());
+                self.agents_sidebar
+                    .stopping_pids
+                    .retain(|pid| entries.iter().any(|e| e.pid == *pid));
+                self.agents_sidebar.entries = entries;
+                self.agents_sidebar.clamp_scroll();
+                self.request_redraw();
+            }
+            UserEvent::AgentStopped { pid, name, result } => {
+                self.agents_sidebar.stopping_pids.remove(&pid);
+                match result {
+                    Ok(()) => {
+                        self.agents_sidebar.entries.retain(|e| e.pid != pid);
+                        self.agents_sidebar.clamp_scroll();
+                        self.show_toast(format!("Stopped {name} (PID {pid})"));
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("Failed to stop {name}: {e}"));
+                    }
+                }
+                self.agents_sidebar.last_scan = None;
+                self.trigger_agents_scan();
+                self.request_redraw();
+            }
+            UserEvent::WaitingAgentsStopped {
+                stopped_pids,
+                failed,
+            } => {
+                for pid in &stopped_pids {
+                    self.agents_sidebar.stopping_pids.remove(pid);
+                }
+                for (pid, _, _) in &failed {
+                    self.agents_sidebar.stopping_pids.remove(pid);
+                }
+                if !stopped_pids.is_empty() {
+                    self.agents_sidebar
+                        .entries
+                        .retain(|e| !stopped_pids.contains(&e.pid));
+                    self.agents_sidebar.clamp_scroll();
+                }
+                let stopped = stopped_pids.len();
+                if failed.is_empty() {
+                    self.show_toast(format!(
+                        "Stopped {stopped} waiting agent{}",
+                        if stopped == 1 { "" } else { "s" }
+                    ));
+                } else {
+                    self.show_toast(format!(
+                        "Stopped {stopped}, {} failed ({})",
+                        failed.len(),
+                        failed[0].2
+                    ));
+                }
+                self.agents_sidebar.last_scan = None;
+                self.trigger_agents_scan();
+                self.request_redraw();
+            }
         }
     }
 
@@ -1276,13 +1661,13 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             let interval = Duration::from_secs(5);
             match self.usage.last_scan {
                 Some(last) if now.duration_since(last) >= interval => {
-                    self.trigger_usage_scan();
+                    self.trigger_usage_scan(false);
                 }
                 Some(last) => {
                     next_wake = next_wake.min(last + interval);
                 }
                 None => {
-                    self.trigger_usage_scan();
+                    self.trigger_usage_scan(false);
                 }
             }
         }
@@ -1319,6 +1704,17 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
         // Live uptime tick while Commands tab is open with active commands
         if self.commands.open && self.commands.manager.active_count() > 0 {
             next_wake = next_wake.min(now + Duration::from_secs(1));
+        }
+
+        // Poll running AI agents every 2 seconds (keeps sidebar & waiting badge live)
+        if !self.agents_sidebar.scanning {
+            let interval = Duration::from_secs(2);
+            match self.agents_sidebar.last_scan {
+                Some(last) if now.duration_since(last) < interval => {
+                    next_wake = next_wake.min(last + interval);
+                }
+                _ => self.trigger_agents_scan(),
+            }
         }
 
         event_loop.set_control_flow(ControlFlow::WaitUntil(next_wake));
@@ -1399,6 +1795,42 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
+                if self.resizing_agents_sidebar {
+                    let desired = position.x.round().max(0.0) as usize;
+                    let clamped = clamp_sidebar_width(desired, self.win_w);
+                    if clamped != self.cfg.agents_sidebar_width {
+                        self.cfg.agents_sidebar_width = clamped;
+                        self.resize_all_tabs();
+                        self.request_redraw();
+                    }
+                    return;
+                }
+                let overlay_open = self.palette.open
+                    || self.usage.open
+                    || self.monitor.open
+                    || self.commands.open
+                    || self.settings.open
+                    || self.docker.open
+                    || self.git.open;
+                let over_agents_resize = self.cfg.show_agents_sidebar
+                    && !overlay_open
+                    && self
+                        .hit_zones
+                        .agents_sidebar_resize_handle
+                        .is_some_and(|r| r.contains(position.x, position.y));
+                if over_agents_resize != self.hovered_agents_resize {
+                    self.hovered_agents_resize = over_agents_resize;
+                    if let Some(ref win) = self.window {
+                        win.set_cursor(if over_agents_resize {
+                            CursorIcon::EwResize
+                        } else if self.hovered_armed {
+                            CursorIcon::Pointer
+                        } else {
+                            CursorIcon::Default
+                        });
+                    }
+                    self.request_redraw();
+                }
                 if let Some((drag_idx, start_x, mut moved)) = self.dragging_tab {
                     if !moved && (position.x - start_x).abs() > 8.0 {
                         moved = true;
@@ -1452,9 +1884,20 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 if self.hovered_util.take().is_some() {
                     self.request_redraw();
                 }
-                if self.hovered_link.take().is_some() {
+                let had_hover = self.hovered_link.take().is_some()
+                    || self.hovered_cwd_segment.take().is_some()
+                    || self.hovered_armed
+                    || (self.hovered_agents_resize && !self.resizing_agents_sidebar);
+                self.hovered_cell = None;
+                self.hovered_armed = false;
+                if !self.resizing_agents_sidebar {
+                    self.hovered_agents_resize = false;
+                }
+                if had_hover {
                     if let Some(ref win) = self.window {
-                        win.set_cursor(CursorIcon::Default);
+                        if !self.resizing_agents_sidebar {
+                            win.set_cursor(CursorIcon::Default);
+                        }
                     }
                     self.request_redraw();
                 }
@@ -1477,6 +1920,12 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         }
                         // Check tab bar clicks
                         if (py as usize) < top_reserved(&self.cfg) {
+                            if let Some(r) = self.hit_zones.agents_sidebar_btn {
+                                if r.contains(px, py) {
+                                    self.toggle_agents_sidebar();
+                                    return;
+                                }
+                            }
                             if let Some(r) = self.hit_zones.settings_btn {
                                 if r.contains(px, py) {
                                     self.toggle_settings_tab();
@@ -1924,7 +2373,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         if self.usage.open {
                             if let Some(r) = self.hit_zones.usage_refresh_btn {
                                 if r.contains(px, py) {
-                                    self.trigger_usage_scan();
+                                    self.trigger_usage_scan(true);
                                     self.show_toast("Refreshing agent usage...");
                                     return;
                                 }
@@ -1935,6 +2384,91 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     self.usage.range = range;
                                     self.usage.scroll = 0;
                                     self.request_redraw();
+                                    return;
+                                }
+                            }
+                            return;
+                        }
+
+                        // Dragging right edge of left Agents sidebar to resize
+                        if self.cfg.show_agents_sidebar
+                            && self
+                                .hit_zones
+                                .agents_sidebar_resize_handle
+                                .is_some_and(|r| r.contains(px, py))
+                        {
+                            self.resizing_agents_sidebar = true;
+                            self.hovered_agents_resize = true;
+                            if let Some(ref win) = self.window {
+                                win.set_cursor(CursorIcon::EwResize);
+                            }
+                            self.request_redraw();
+                            return;
+                        }
+
+                        // Clicks inside left Agents sidebar
+                        if self.cfg.show_agents_sidebar
+                            && self.hit_zones.agents_sidebar_area.is_some_and(|r| r.contains(px, py))
+                        {
+                            if self
+                                .hit_zones
+                                .agents_sidebar_close_btn
+                                .is_some_and(|r| r.contains(px, py))
+                            {
+                                self.toggle_agents_sidebar();
+                                return;
+                            }
+                            let filter_btns = self.hit_zones.agents_filter_btns.clone();
+                            for (filter, r) in filter_btns {
+                                if r.contains(px, py) {
+                                    self.agents_sidebar.filter = filter;
+                                    self.agents_sidebar.scroll = 0;
+                                    self.request_redraw();
+                                    return;
+                                }
+                            }
+                            if self
+                                .hit_zones
+                                .agents_stop_all_waiting_btn
+                                .is_some_and(|r| r.contains(px, py))
+                            {
+                                self.stop_all_waiting_agents();
+                                return;
+                            }
+                            let stop_btns = self.hit_zones.agents_stop_btns.clone();
+                            for (entry_idx, r) in stop_btns {
+                                if r.contains(px, py) {
+                                    if let Some(entry) =
+                                        self.agents_sidebar.entries.get(entry_idx).cloned()
+                                    {
+                                        self.stop_agent(entry);
+                                    }
+                                    return;
+                                }
+                            }
+                            let agent_rows = self.hit_zones.agents_rows.clone();
+                            for (entry_idx, r) in agent_rows {
+                                if r.contains(px, py) {
+                                    if let Some(entry) =
+                                        self.agents_sidebar.entries.get(entry_idx).cloned()
+                                    {
+                                        match entry.source {
+                                            AgentSource::Tab { tab_index, .. } => {
+                                                self.select_tab(tab_index);
+                                            }
+                                            AgentSource::External => {
+                                                let home = dirs::home_dir();
+                                                let dir = shorten_cwd(&entry.cwd, home.as_deref());
+                                                self.show_toast(format!(
+                                                    "{} ({}) · PID {} · {}",
+                                                    entry.name,
+                                                    entry.status.label(),
+                                                    entry.pid,
+                                                    dir
+                                                ));
+                                            }
+                                        }
+                                    }
                                     return;
                                 }
                             }
@@ -1967,11 +2501,61 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             }
                         }
 
-                        // Cmd+Click (macOS) / Ctrl+Click (Linux) opens hovered URL or OSC 8 link
-                        if self.cmd_or_ctrl() {
-                            if let Some((_, _, _, url)) = self.hovered_link.clone() {
-                                self.open_url(&url);
+                        // Clicks on bottom status bar CWD breadcrumbs
+                        if self.cfg.show_status_bar
+                            && (py as usize) >= self.win_h.saturating_sub(STATUS_BAR_H)
+                        {
+                            let clicked_dir = self
+                                .hit_zones
+                                .status_cwd_segments
+                                .iter()
+                                .find(|(_, r)| r.contains(px, py))
+                                .map(|(p, _)| p.clone());
+                            if let Some(dir) = clicked_dir {
+                                let alt_screen = self
+                                    .tabs
+                                    .get(self.active_tab)
+                                    .and_then(|t| t.grid.lock().ok())
+                                    .is_some_and(|g| g.is_alt_screen());
+                                if self.modifiers.alt_key() || alt_screen {
+                                    self.open_path(&dir);
+                                } else {
+                                    self.cd_to_path(&dir);
+                                }
                                 return;
+                            }
+                        }
+
+                        // Cmd+Click (macOS) / Ctrl+Click (Linux) activates hovered links, files, and dirs.
+                        // Option/Alt+Click on a directory reveals it in Finder / file manager.
+                        if let Some((_, _, _, target)) = self.hovered_link.clone() {
+                            match target {
+                                ClickTarget::Directory(path) if self.modifiers.alt_key() => {
+                                    self.open_path(&path);
+                                    return;
+                                }
+                                ClickTarget::Directory(path) if self.cmd_or_ctrl() => {
+                                    let alt_screen = self
+                                        .tabs
+                                        .get(self.active_tab)
+                                        .and_then(|t| t.grid.lock().ok())
+                                        .is_some_and(|g| g.is_alt_screen());
+                                    if alt_screen {
+                                        self.open_path(&path);
+                                    } else {
+                                        self.cd_to_path(&path);
+                                    }
+                                    return;
+                                }
+                                ClickTarget::File(path) if self.cmd_or_ctrl() => {
+                                    self.open_path(&path);
+                                    return;
+                                }
+                                ClickTarget::Url(url) if self.cmd_or_ctrl() => {
+                                    self.open_url(&url);
+                                    return;
+                                }
+                                _ => {}
                             }
                         }
 
@@ -2017,6 +2601,25 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         }
                     }
                     (MouseButton::Left, ElementState::Released) => {
+                        if self.resizing_agents_sidebar {
+                            self.resizing_agents_sidebar = false;
+                            let _ = self.cfg.save();
+                            let over_handle = self.cfg.show_agents_sidebar
+                                && self
+                                    .hit_zones
+                                    .agents_sidebar_resize_handle
+                                    .is_some_and(|r| r.contains(px, py));
+                            self.hovered_agents_resize = over_handle;
+                            if let Some(ref win) = self.window {
+                                win.set_cursor(if over_handle {
+                                    CursorIcon::EwResize
+                                } else {
+                                    CursorIcon::Default
+                                });
+                            }
+                            self.request_redraw();
+                            return;
+                        }
                         self.dragging_tab = None;
                         let should_copy = self.selecting || self.selection_pending_copy;
                         self.selecting = false;
@@ -2211,6 +2814,31 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     }
                     return;
                 }
+                if self.cfg.show_agents_sidebar
+                    && self
+                        .hit_zones
+                        .agents_sidebar_area
+                        .is_some_and(|r| r.contains(self.cursor_pos.0, self.cursor_pos.1))
+                {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y as isize,
+                        MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as isize,
+                    };
+                    let max_scroll = self.agents_sidebar.filtered_len().saturating_sub(1);
+                    if lines > 0 {
+                        self.agents_sidebar.scroll =
+                            self.agents_sidebar.scroll.saturating_sub(lines as usize);
+                        self.request_redraw();
+                    } else if lines < 0 {
+                        self.agents_sidebar.scroll = self
+                            .agents_sidebar
+                            .scroll
+                            .saturating_add((-lines) as usize)
+                            .min(max_scroll);
+                        self.request_redraw();
+                    }
+                    return;
+                }
                 let lines = self.accumulate_scroll_lines(delta, 14.0, 3.0);
                 if lines != 0 {
                     // Shift+wheel bypasses app mouse tracking to scroll local scrollback.
@@ -2250,6 +2878,8 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             g.scroll_view(lines);
                         }
                     }
+                    self.hovered_cell = None;
+                    self.update_hovered_link();
                     self.request_redraw();
                 }
             }
@@ -2267,6 +2897,16 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
     }
 }
 
+
+fn truncate_tail(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let tail: String = s.chars().skip(count - keep).collect();
+    format!("…{tail}")
+}
 
 pub(crate) fn shell_escape_path(path: &std::path::Path) -> String {
     let s = path.to_string_lossy();

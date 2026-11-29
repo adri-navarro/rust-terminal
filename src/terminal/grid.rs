@@ -1,6 +1,7 @@
 use crate::completer::CompletionKind;
 use crate::config::{Rgb, Theme};
 use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
 use vte::{Params, Perform};
 
 pub const FLAG_BOLD: u8 = 1 << 0;
@@ -9,6 +10,86 @@ pub const FLAG_ITALIC: u8 = 1 << 2;
 pub const FLAG_UNDERLINE: u8 = 1 << 3;
 pub const FLAG_INVERSE: u8 = 1 << 4;
 pub const FLAG_STRIKE: u8 = 1 << 5;
+/// Leading cell of a 2-column wide character (CJK, fullwidth, wide emoji).
+pub const FLAG_WIDE: u8 = 1 << 6;
+/// Trailing continuation cell of a 2-column wide character (`ch == '\0'`).
+pub const FLAG_WIDE_CONT: u8 = 1 << 7;
+
+/// Terminal display width of a Unicode scalar value: 0 (combining/format/variation),
+/// 2 (East Asian Wide/Fullwidth and Emoji_Presentation), or 1 (standard).
+pub fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if cp < 0x20 || (0x7F..=0x9F).contains(&cp) {
+        return 0;
+    }
+    if cp < 0x0300 {
+        return 1;
+    }
+    // Zero-width combining marks, variation selectors, joiners, and format controls
+    if matches!(
+        cp,
+        0x0300..=0x036F   // Combining Diacritical Marks
+        | 0x0483..=0x0489 // Cyrillic combining
+        | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 // Hebrew combining
+        | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED // Arabic combining
+        | 0x1160..=0x11FF // Hangul Jamo medial/final
+        | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+        | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+        | 0x200B..=0x200F // ZWSP, ZWNJ, ZWJ, LRM, RLM
+        | 0x202A..=0x202E // Bidi embeddings/overrides
+        | 0x2060..=0x206F // Word Joiner, invisible math/bidi controls
+        | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
+        | 0xD7B0..=0xD7FF // Hangul Jamo Extended-B
+        | 0xFE00..=0xFE0F // Variation Selectors
+        | 0xFE20..=0xFE2F // Combining Half Marks
+        | 0xFEFF          // BOM / ZWNBSP
+        | 0xE0100..=0xE01EF // Variation Selectors Supplement
+    ) {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth and Emoji_Presentation=Yes characters
+    if matches!(
+        cp,
+        0x1100..=0x115F     // Hangul Jamo initial
+        | 0x231A..=0x231B   // Watch, Hourglass
+        | 0x2329..=0x232A   // Angle brackets
+        | 0x23E9..=0x23EC   // Fast-forward/rewind/up/down
+        | 0x23F0 | 0x23F3   // Alarm clock, Hourglass flowing
+        | 0x25FD..=0x25FE   // Medium small squares
+        | 0x2614..=0x2615   // Umbrella, Hot beverage
+        | 0x2648..=0x2653   // Zodiac
+        | 0x267F | 0x2693 | 0x26A1
+        | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5
+        | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD
+        | 0x2705 | 0x270A..=0x270B | 0x2728 | 0x274C | 0x274E
+        | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF
+        | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55
+        | 0x2E80..=0x303E   // CJK Radicals, Kangxi, Symbols & Punctuation
+        | 0x3041..=0x33FF   // Hiragana, Katakana, Bopomofo, CJK Compat
+        | 0x3400..=0x4DBF   // CJK Unified Ideographs Extension A
+        | 0x4E00..=0xA4CF   // CJK Unified Ideographs, Yi
+        | 0xA960..=0xA97F   // Hangul Jamo Extended-A
+        | 0xAC00..=0xD7A3   // Hangul Syllables
+        | 0xF900..=0xFAFF   // CJK Compatibility Ideographs
+        | 0xFE10..=0xFE19   // Vertical Forms
+        | 0xFE30..=0xFE6F   // CJK Compatibility Forms, Small Form Variants
+        | 0xFF01..=0xFF60   // Fullwidth ASCII / Punctuation
+        | 0xFFE0..=0xFFE6   // Fullwidth Symbols
+        | 0x1F004 | 0x1F0CF
+        | 0x1F18E | 0x1F191..=0x1F19A | 0x1F1E6..=0x1F1FF
+        | 0x1F201..=0x1F202 | 0x1F21A | 0x1F22F | 0x1F232..=0x1F23A | 0x1F250..=0x1F251
+        | 0x1F300..=0x1F64F // Misc Symbols & Pictographs, Emoticons
+        | 0x1F680..=0x1F6FF // Transport & Map Symbols
+        | 0x1F7E0..=0x1F7EB // Colored geometric circles/squares
+        | 0x1F900..=0x1F9FF // Supplemental Symbols & Pictographs
+        | 0x1FA00..=0x1FAFF // Symbols & Pictographs Extended-A
+        | 0x20000..=0x2FFFD // CJK Unified Ideographs Extensions B-F
+        | 0x30000..=0x3FFFD // CJK Unified Ideographs Extension G+
+    ) {
+        return 2;
+    }
+    1
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorSpec {
@@ -62,6 +143,13 @@ impl Default for Cell {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickTarget {
+    Url(String),
+    Directory(PathBuf),
+    File(PathBuf),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch {
     /// Absolute row index: `0..scrollback.len()` are scrollback lines,
@@ -84,6 +172,29 @@ pub struct PopupState {
     pub selected: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SavedCursor {
+    row: usize,
+    col: usize,
+    wrap_next: bool,
+    fg: ColorSpec,
+    bg: ColorSpec,
+    flags: u8,
+}
+
+impl Default for SavedCursor {
+    fn default() -> Self {
+        Self {
+            row: 0,
+            col: 0,
+            wrap_next: false,
+            fg: ColorSpec::DefaultFg,
+            bg: ColorSpec::DefaultBg,
+            flags: 0,
+        }
+    }
+}
+
 pub struct TerminalGrid {
     pub cols: usize,
     pub rows: usize,
@@ -93,13 +204,16 @@ pub struct TerminalGrid {
     pub scroll_offset: usize, // 0 = live bottom, >0 = scrolled up N lines
 
     alt_cells: Option<Vec<Vec<Cell>>>,
-    alt_saved_cursor: (usize, usize),
+    alt_saved_cursor: SavedCursor,
 
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub cursor_visible: bool,
-    saved_cursor: (usize, usize),
+    saved_cursor: SavedCursor,
     wrap_next: bool,
+    auto_wrap: bool,
+    insert_mode: bool,
+    last_printed: Option<char>,
 
     scroll_top: usize,
     scroll_bottom: usize,
@@ -136,12 +250,15 @@ impl TerminalGrid {
             max_scrollback,
             scroll_offset: 0,
             alt_cells: None,
-            alt_saved_cursor: (0, 0),
+            alt_saved_cursor: SavedCursor::default(),
             cursor_row: 0,
             cursor_col: 0,
             cursor_visible: true,
-            saved_cursor: (0, 0),
+            saved_cursor: SavedCursor::default(),
             wrap_next: false,
+            auto_wrap: true,
+            insert_mode: false,
+            last_printed: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             cur_fg: ColorSpec::DefaultFg,
@@ -177,6 +294,11 @@ impl TerminalGrid {
         // Resize existing rows horizontally
         for row in &mut self.cells {
             row.resize(new_cols, Cell::default());
+            if let Some(last) = row.last_mut() {
+                if last.flags & FLAG_WIDE != 0 {
+                    *last = Cell::default();
+                }
+            }
         }
 
         if new_rows > self.rows {
@@ -243,6 +365,27 @@ impl TerminalGrid {
         } else {
             self.cells.get(virtual_idx - sb_len).map(|v| v.as_slice())
         }
+    }
+
+    /// Collects the last `max_lines` non-empty rows from the live screen buffer.
+    pub fn screen_tail_text(&self, max_lines: usize) -> String {
+        let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+        for row in self.cells.iter().rev() {
+            let line: String = row
+                .iter()
+                .filter(|c| c.flags & FLAG_WIDE_CONT == 0)
+                .map(|c| c.ch)
+                .collect();
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+                if lines.len() >= max_lines {
+                    break;
+                }
+            }
+        }
+        lines.reverse();
+        lines.join("\n")
     }
 
     /// True while any of mouse modes 1000, 1002 or 1003 is enabled.
@@ -436,6 +579,8 @@ impl TerminalGrid {
                 8
             } else if rest.starts_with("http://") {
                 7
+            } else if rest.starts_with("file://") {
+                7
             } else {
                 let ch = rest.chars().next()?;
                 byte_pos += ch.len_utf8();
@@ -492,6 +637,83 @@ impl TerminalGrid {
                 }
             }
         }
+        None
+    }
+
+    /// Detect a clickable link (OSC 8, `http(s)://`, `file://`) or existing filesystem
+    /// directory/file path (absolute, `~/`, relative, or bare name in `cwd`) at `(vis_row, col)`.
+    /// Returns `(start_col, end_col_inclusive, ClickTarget)`.
+    pub fn link_or_path_at(
+        &self,
+        vis_row: usize,
+        col: usize,
+        cwd: Option<&Path>,
+    ) -> Option<(usize, usize, ClickTarget)> {
+        if let Some((start, end, url)) = self.url_at(vis_row, col) {
+            if let Some(path) = decode_file_url(&url) {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let clean = normalize_path(&path);
+                    let target = if meta.is_dir() {
+                        ClickTarget::Directory(clean)
+                    } else {
+                        ClickTarget::File(clean)
+                    };
+                    return Some((start, end, target));
+                }
+            }
+            return Some((start, end, ClickTarget::Url(url)));
+        }
+
+        let row = self.visible_row(vis_row)?;
+        let chars: Vec<char> = row.iter().map(|c| c.ch).collect();
+        if col >= chars.len() || is_path_delimiter(chars[col]) {
+            return None;
+        }
+
+        let mut start = col;
+        while start > 0 && !is_path_delimiter(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = col + 1;
+        while end < chars.len() && !is_path_delimiter(chars[end]) {
+            end += 1;
+        }
+
+        // Trim leading punctuation that commonly prefixes paths in logs/prompts.
+        while start < end && matches!(chars[start], ',' | ':' | ';') {
+            start += 1;
+        }
+        // Trim trailing punctuation that commonly follows paths in output.
+        while end > start && matches!(chars[end - 1], ',' | ';' | ':' | '!') {
+            end -= 1;
+        }
+        if start >= end || col < start || col >= end {
+            return None;
+        }
+
+        let raw: String = chars[start..end].iter().collect();
+
+        // Try the raw token (with optional :line[:col] stripped), and if it ends in '.'
+        // (e.g. end-of-sentence "README.md.") also try without the trailing period.
+        let mut candidates: Vec<(usize, usize, &str)> = Vec::with_capacity(2);
+        let stripped = strip_line_col_suffix(&raw);
+        candidates.push((start, end - 1, stripped));
+        if raw.ends_with('.') && raw != "." && raw != ".." {
+            let trimmed = raw.trim_end_matches('.');
+            if !trimmed.is_empty() {
+                let trim_len = trimmed.chars().count();
+                if col < start + trim_len {
+                    candidates.push((start, start + trim_len - 1, strip_line_col_suffix(trimmed)));
+                }
+            }
+        }
+
+        for (c_start, c_end, cand) in candidates {
+            if let Some(target) = resolve_existing_path(cand, cwd) {
+                return Some((c_start, c_end, target));
+            }
+        }
+
         None
     }
 
@@ -555,6 +777,46 @@ impl TerminalGrid {
         }
     }
 
+    fn snapshot_cursor(&self) -> SavedCursor {
+        SavedCursor {
+            row: self.cursor_row,
+            col: self.cursor_col,
+            wrap_next: self.wrap_next,
+            fg: self.cur_fg,
+            bg: self.cur_bg,
+            flags: self.cur_flags,
+        }
+    }
+
+    fn apply_saved_cursor(&mut self, saved: SavedCursor) {
+        self.cursor_row = saved.row.min(self.rows - 1);
+        self.cursor_col = saved.col.min(self.cols - 1);
+        self.wrap_next = saved.wrap_next && self.cursor_col + 1 >= self.cols;
+        self.cur_fg = saved.fg;
+        self.cur_bg = saved.bg;
+        self.cur_flags = saved.flags;
+    }
+
+    /// If writing or erasing at `(row, col)` splits an existing 2-cell wide character,
+    /// clear the orphaned other half to a blank cell.
+    fn clear_wide_overlap(&mut self, row: usize, col: usize) {
+        if row >= self.rows || col >= self.cols {
+            return;
+        }
+        let blank = self.blank_cell();
+        let flags = self.cells[row][col].flags;
+        if flags & FLAG_WIDE_CONT != 0 && col > 0 && self.cells[row][col - 1].flags & FLAG_WIDE != 0
+        {
+            self.cells[row][col - 1] = blank;
+        }
+        if flags & FLAG_WIDE != 0
+            && col + 1 < self.cols
+            && self.cells[row][col + 1].flags & FLAG_WIDE_CONT != 0
+        {
+            self.cells[row][col + 1] = blank;
+        }
+    }
+
     fn enter_alt_screen(&mut self) {
         if self.alt_cells.is_some() {
             return;
@@ -564,9 +826,10 @@ impl TerminalGrid {
             vec![vec![Cell::default(); self.cols]; self.rows],
         );
         self.alt_cells = Some(primary);
-        self.alt_saved_cursor = (self.cursor_row, self.cursor_col);
+        self.alt_saved_cursor = self.snapshot_cursor();
         self.cursor_row = 0;
         self.cursor_col = 0;
+        self.wrap_next = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
         self.scroll_offset = 0;
@@ -576,31 +839,45 @@ impl TerminalGrid {
     fn leave_alt_screen(&mut self) {
         if let Some(primary) = self.alt_cells.take() {
             self.cells = primary;
-            self.cursor_row = self.alt_saved_cursor.0.min(self.rows - 1);
-            self.cursor_col = self.alt_saved_cursor.1.min(self.cols - 1);
+            let saved = self.alt_saved_cursor;
+            self.apply_saved_cursor(saved);
             self.scroll_top = 0;
             self.scroll_bottom = self.rows - 1;
         }
     }
 
     fn apply_sgr(&mut self, params: &Params) {
-        let mut flat: Vec<u16> = Vec::new();
-        for p in params.iter() {
-            if p.is_empty() {
-                flat.push(0);
-            } else {
-                for &v in p {
-                    flat.push(v);
-                }
-            }
-        }
-        if flat.is_empty() {
-            flat.push(0);
+        let groups: Vec<&[u16]> = params.iter().collect();
+        if groups.is_empty() {
+            self.cur_fg = ColorSpec::DefaultFg;
+            self.cur_bg = ColorSpec::DefaultBg;
+            self.cur_flags = 0;
+            return;
         }
 
+        let parse_colon_color = |sub: &[u16]| -> Option<ColorSpec> {
+            match sub.get(1).copied() {
+                Some(5) => sub.get(2).map(|&idx| ColorSpec::Indexed(idx as u8)),
+                Some(2) => {
+                    // ITU T.416: 38:2:colorspace:r:g:b (len >= 6) or 38:2:r:g:b (len == 5)
+                    let (r, g, b) = if sub.len() >= 6 {
+                        (sub[3] as u8, sub[4] as u8, sub[5] as u8)
+                    } else if sub.len() == 5 {
+                        (sub[2] as u8, sub[3] as u8, sub[4] as u8)
+                    } else {
+                        return None;
+                    };
+                    Some(ColorSpec::TrueColor(Rgb::new(r, g, b)))
+                }
+                _ => None,
+            }
+        };
+
         let mut i = 0;
-        while i < flat.len() {
-            match flat[i] {
+        while i < groups.len() {
+            let sub = groups[i];
+            let code = sub.first().copied().unwrap_or(0);
+            match code {
                 0 => {
                     self.cur_fg = ColorSpec::DefaultFg;
                     self.cur_bg = ColorSpec::DefaultBg;
@@ -609,7 +886,14 @@ impl TerminalGrid {
                 1 => self.cur_flags |= FLAG_BOLD,
                 2 => self.cur_flags |= FLAG_DIM,
                 3 => self.cur_flags |= FLAG_ITALIC,
-                4 => self.cur_flags |= FLAG_UNDERLINE,
+                4 => {
+                    // Handle `4:0` (no underline) and `4:1`..`4:5` (underline styles)
+                    if sub.len() > 1 && sub[1] == 0 {
+                        self.cur_flags &= !FLAG_UNDERLINE;
+                    } else {
+                        self.cur_flags |= FLAG_UNDERLINE;
+                    }
+                }
                 7 => self.cur_flags |= FLAG_INVERSE,
                 9 => self.cur_flags |= FLAG_STRIKE,
                 22 => self.cur_flags &= !(FLAG_BOLD | FLAG_DIM),
@@ -617,38 +901,58 @@ impl TerminalGrid {
                 24 => self.cur_flags &= !FLAG_UNDERLINE,
                 27 => self.cur_flags &= !FLAG_INVERSE,
                 29 => self.cur_flags &= !FLAG_STRIKE,
-                30..=37 => self.cur_fg = ColorSpec::Indexed((flat[i] - 30) as u8),
+                30..=37 => self.cur_fg = ColorSpec::Indexed((code - 30) as u8),
                 38 => {
-                    if i + 2 < flat.len() && flat[i + 1] == 5 {
-                        self.cur_fg = ColorSpec::Indexed(flat[i + 2] as u8);
+                    if sub.len() > 1 {
+                        if let Some(c) = parse_colon_color(sub) {
+                            self.cur_fg = c;
+                        }
+                    } else if i + 2 < groups.len() && groups[i + 1].first().copied() == Some(5) {
+                        let idx = groups[i + 2].first().copied().unwrap_or(0) as u8;
+                        self.cur_fg = ColorSpec::Indexed(idx);
                         i += 2;
-                    } else if i + 4 < flat.len() && flat[i + 1] == 2 {
-                        self.cur_fg = ColorSpec::TrueColor(Rgb::new(
-                            flat[i + 2] as u8,
-                            flat[i + 3] as u8,
-                            flat[i + 4] as u8,
-                        ));
+                    } else if i + 4 < groups.len() && groups[i + 1].first().copied() == Some(2) {
+                        let r = groups[i + 2].first().copied().unwrap_or(0) as u8;
+                        let g = groups[i + 3].first().copied().unwrap_or(0) as u8;
+                        let b = groups[i + 4].first().copied().unwrap_or(0) as u8;
+                        self.cur_fg = ColorSpec::TrueColor(Rgb::new(r, g, b));
                         i += 4;
                     }
                 }
                 39 => self.cur_fg = ColorSpec::DefaultFg,
-                40..=47 => self.cur_bg = ColorSpec::Indexed((flat[i] - 40) as u8),
+                40..=47 => self.cur_bg = ColorSpec::Indexed((code - 40) as u8),
                 48 => {
-                    if i + 2 < flat.len() && flat[i + 1] == 5 {
-                        self.cur_bg = ColorSpec::Indexed(flat[i + 2] as u8);
+                    if sub.len() > 1 {
+                        if let Some(c) = parse_colon_color(sub) {
+                            self.cur_bg = c;
+                        }
+                    } else if i + 2 < groups.len() && groups[i + 1].first().copied() == Some(5) {
+                        let idx = groups[i + 2].first().copied().unwrap_or(0) as u8;
+                        self.cur_bg = ColorSpec::Indexed(idx);
                         i += 2;
-                    } else if i + 4 < flat.len() && flat[i + 1] == 2 {
-                        self.cur_bg = ColorSpec::TrueColor(Rgb::new(
-                            flat[i + 2] as u8,
-                            flat[i + 3] as u8,
-                            flat[i + 4] as u8,
-                        ));
+                    } else if i + 4 < groups.len() && groups[i + 1].first().copied() == Some(2) {
+                        let r = groups[i + 2].first().copied().unwrap_or(0) as u8;
+                        let g = groups[i + 3].first().copied().unwrap_or(0) as u8;
+                        let b = groups[i + 4].first().copied().unwrap_or(0) as u8;
+                        self.cur_bg = ColorSpec::TrueColor(Rgb::new(r, g, b));
                         i += 4;
                     }
                 }
                 49 => self.cur_bg = ColorSpec::DefaultBg,
-                90..=97 => self.cur_fg = ColorSpec::Indexed((flat[i] - 90 + 8) as u8),
-                100..=107 => self.cur_bg = ColorSpec::Indexed((flat[i] - 100 + 8) as u8),
+                58 => {
+                    // Underline color (not rendered separately, but consume semicolon args if any)
+                    if sub.len() == 1 {
+                        if i + 2 < groups.len() && groups[i + 1].first().copied() == Some(5) {
+                            i += 2;
+                        } else if i + 4 < groups.len() && groups[i + 1].first().copied() == Some(2)
+                        {
+                            i += 4;
+                        }
+                    }
+                }
+                59 => {}
+                90..=97 => self.cur_fg = ColorSpec::Indexed((code - 90 + 8) as u8),
+                100..=107 => self.cur_bg = ColorSpec::Indexed((code - 100 + 8) as u8),
                 _ => {}
             }
             i += 1;
@@ -677,7 +981,11 @@ impl TerminalGrid {
                 cells.len().saturating_sub(1)
             };
             if c_start <= c_end && c_start < cells.len() {
-                let line: String = cells[c_start..=c_end].iter().map(|c| c.ch).collect();
+                let line: String = cells[c_start..=c_end]
+                    .iter()
+                    .filter(|c| c.flags & FLAG_WIDE_CONT == 0)
+                    .map(|c| c.ch)
+                    .collect();
                 out.push_str(line.trim_end());
             }
             if row < b.0 {
@@ -741,26 +1049,234 @@ fn decode_osc_field(s: &str) -> String {
     out
 }
 
+fn is_path_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | ';' | '&'
+                | '*' | '?' | '='
+        )
+        || ('\u{2500}'..='\u{259F}').contains(&c)
+}
+
+/// Strips trailing `:line` or `:line:col` suffixes (e.g. `src/main.rs:42:10` -> `src/main.rs`).
+fn strip_line_col_suffix(s: &str) -> &str {
+    let mut cur = s;
+    for _ in 0..2 {
+        if let Some((head, tail)) = cur.rsplit_once(':') {
+            if !head.is_empty() && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+                cur = head;
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
+fn decode_file_url(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let path_part = if rest.starts_with('/') {
+        rest
+    } else if let Some(idx) = rest.find('/') {
+        &rest[idx..]
+    } else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(path_part.len());
+    let bytes = path_part.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().map(PathBuf::from)
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            _ => out.push(comp),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+fn resolve_existing_path(cand: &str, cwd: Option<&Path>) -> Option<ClickTarget> {
+    if cand.is_empty() || cand == "." || cand == "/" {
+        return None;
+    }
+
+    let check = |p: PathBuf| -> Option<ClickTarget> {
+        let meta = std::fs::metadata(&p).ok()?;
+        let clean = normalize_path(&p);
+        if meta.is_dir() {
+            Some(ClickTarget::Directory(clean))
+        } else if meta.is_file() {
+            Some(ClickTarget::File(clean))
+        } else {
+            None
+        }
+    };
+
+    if cand == "~" {
+        return dirs::home_dir().and_then(check);
+    }
+    if let Some(rest) = cand.strip_prefix("~/") {
+        return dirs::home_dir().map(|h| h.join(rest)).and_then(check);
+    }
+    if cand.starts_with('/') {
+        return check(PathBuf::from(cand));
+    }
+
+    let cwd = cwd?;
+    if let Some(hit) = check(cwd.join(cand)) {
+        return Some(hit);
+    }
+    // Support git diff prefixes like `a/src/main.rs` or `b/src/main.rs`.
+    if let Some(stripped) = cand.strip_prefix("a/").or_else(|| cand.strip_prefix("b/")) {
+        if !stripped.is_empty() {
+            if let Some(hit) = check(cwd.join(stripped)) {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
 impl Perform for TerminalGrid {
     fn print(&mut self, c: char) {
+        let width = char_display_width(c);
+        if width == 0 {
+            return;
+        }
+        self.last_printed = Some(c);
+
         if self.wrap_next {
-            self.cursor_col = 0;
-            self.line_feed();
+            if self.auto_wrap {
+                self.cursor_col = 0;
+                self.line_feed();
+            }
             self.wrap_next = false;
         }
 
-        if self.cursor_row < self.rows && self.cursor_col < self.cols {
-            self.cells[self.cursor_row][self.cursor_col] = Cell {
+        if width == 2 {
+            if self.cursor_col + 2 > self.cols {
+                if self.auto_wrap {
+                    let row = self.cursor_row;
+                    let col = self.cursor_col;
+                    self.clear_wide_overlap(row, col);
+                    if row < self.rows && col < self.cols {
+                        self.cells[row][col] = self.blank_cell();
+                    }
+                    self.cursor_col = 0;
+                    self.line_feed();
+                } else {
+                    self.cursor_col = self.cols.saturating_sub(2);
+                }
+            }
+
+            let row = self.cursor_row;
+            let col = self.cursor_col;
+            if row < self.rows && col + 1 < self.cols {
+                if self.insert_mode {
+                    let blank = self.blank_cell();
+                    let r = &mut self.cells[row];
+                    for _ in 0..2 {
+                        r.pop();
+                        r.insert(col, blank);
+                    }
+                    if let Some(last) = r.last_mut() {
+                        if last.flags & FLAG_WIDE != 0 {
+                            *last = blank;
+                        }
+                    }
+                }
+                self.clear_wide_overlap(row, col);
+                self.clear_wide_overlap(row, col + 1);
+                let base_flags = self.cur_flags & !(FLAG_WIDE | FLAG_WIDE_CONT);
+                self.cells[row][col] = Cell {
+                    ch: c,
+                    fg: self.cur_fg,
+                    bg: self.cur_bg,
+                    flags: base_flags | FLAG_WIDE,
+                    hyperlink_id: self.cur_hyperlink,
+                };
+                self.cells[row][col + 1] = Cell {
+                    ch: '\0',
+                    fg: self.cur_fg,
+                    bg: self.cur_bg,
+                    flags: base_flags | FLAG_WIDE_CONT,
+                    hyperlink_id: self.cur_hyperlink,
+                };
+            }
+
+            if self.cursor_col + 2 >= self.cols {
+                self.cursor_col = self.cols - 1;
+                if self.auto_wrap {
+                    self.wrap_next = true;
+                }
+            } else {
+                self.cursor_col += 2;
+            }
+            return;
+        }
+
+        let row = self.cursor_row;
+        let col = self.cursor_col;
+        if row < self.rows && col < self.cols {
+            if self.insert_mode {
+                let blank = self.blank_cell();
+                let r = &mut self.cells[row];
+                r.pop();
+                r.insert(col, blank);
+                if let Some(last) = r.last_mut() {
+                    if last.flags & FLAG_WIDE != 0 {
+                        *last = blank;
+                    }
+                }
+            }
+            self.clear_wide_overlap(row, col);
+            self.cells[row][col] = Cell {
                 ch: c,
                 fg: self.cur_fg,
                 bg: self.cur_bg,
-                flags: self.cur_flags,
+                flags: self.cur_flags & !(FLAG_WIDE | FLAG_WIDE_CONT),
                 hyperlink_id: self.cur_hyperlink,
             };
         }
 
         if self.cursor_col + 1 >= self.cols {
-            self.wrap_next = true;
+            if self.auto_wrap {
+                self.wrap_next = true;
+            }
         } else {
             self.cursor_col += 1;
         }
@@ -801,6 +1317,12 @@ impl Perform for TerminalGrid {
                     for p in params.iter() {
                         match p.first().copied().unwrap_or(0) {
                             1 => self.app_cursor_keys = enable,
+                            7 => {
+                                self.auto_wrap = enable;
+                                if !enable {
+                                    self.wrap_next = false;
+                                }
+                            }
                             25 => self.cursor_visible = enable,
                             47 | 1047 | 1049 => {
                                 if enable {
@@ -839,6 +1361,14 @@ impl Perform for TerminalGrid {
         }
 
         match action {
+            'h' | 'l' => {
+                let enable = action == 'h';
+                for p in params.iter() {
+                    if p.first().copied().unwrap_or(0) == 4 {
+                        self.insert_mode = enable;
+                    }
+                }
+            }
             'A' => {
                 let n = param_or(params, 0, 1);
                 self.cursor_row = self.cursor_row.saturating_sub(n);
@@ -876,6 +1406,31 @@ impl Perform for TerminalGrid {
                 self.cursor_col = col.min(self.cols - 1);
                 self.wrap_next = false;
             }
+            'I' => {
+                let n = param_or(params, 0, 1);
+                self.wrap_next = false;
+                let next = ((self.cursor_col / 8) + n) * 8;
+                self.cursor_col = next.min(self.cols - 1);
+            }
+            'Z' => {
+                let n = param_or(params, 0, 1);
+                self.wrap_next = false;
+                let cur_stop = self.cursor_col / 8;
+                let target_stop = if self.cursor_col % 8 == 0 {
+                    cur_stop.saturating_sub(n)
+                } else {
+                    cur_stop.saturating_sub(n.saturating_sub(1))
+                };
+                self.cursor_col = target_stop * 8;
+            }
+            'b' => {
+                if let Some(ch) = self.last_printed {
+                    let n = param_or(params, 0, 1).min(self.cols.saturating_mul(self.rows));
+                    for _ in 0..n {
+                        self.print(ch);
+                    }
+                }
+            }
             'd' => {
                 let row = param_or(params, 0, 1).saturating_sub(1);
                 self.cursor_row = row.min(self.rows - 1);
@@ -893,6 +1448,7 @@ impl Perform for TerminalGrid {
                 let blank = self.blank_cell();
                 match mode {
                     0 => {
+                        self.clear_wide_overlap(self.cursor_row, self.cursor_col);
                         for c in self.cursor_col..self.cols {
                             self.cells[self.cursor_row][c] = blank;
                         }
@@ -904,7 +1460,9 @@ impl Perform for TerminalGrid {
                         for r in 0..self.cursor_row {
                             self.cells[r].fill(blank);
                         }
-                        for c in 0..=self.cursor_col.min(self.cols - 1) {
+                        let end = self.cursor_col.min(self.cols - 1);
+                        self.clear_wide_overlap(self.cursor_row, end);
+                        for c in 0..=end {
                             self.cells[self.cursor_row][c] = blank;
                         }
                     }
@@ -926,12 +1484,15 @@ impl Perform for TerminalGrid {
                 let r = self.cursor_row;
                 match mode {
                     0 => {
+                        self.clear_wide_overlap(r, self.cursor_col);
                         for c in self.cursor_col..self.cols {
                             self.cells[r][c] = blank;
                         }
                     }
                     1 => {
-                        for c in 0..=self.cursor_col.min(self.cols - 1) {
+                        let end = self.cursor_col.min(self.cols - 1);
+                        self.clear_wide_overlap(r, end);
+                        for c in 0..=end {
                             self.cells[r][c] = blank;
                         }
                     }
@@ -943,9 +1504,12 @@ impl Perform for TerminalGrid {
             }
             'L' => {
                 let n = param_or(params, 0, 1);
+                self.wrap_next = false;
                 if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    self.cursor_col = 0;
                     let blank = self.blank_cell();
-                    for _ in 0..n {
+                    let count = n.min(self.scroll_bottom - self.cursor_row + 1);
+                    for _ in 0..count {
                         self.cells.remove(self.scroll_bottom);
                         self.cells.insert(self.cursor_row, vec![blank; self.cols]);
                     }
@@ -953,25 +1517,40 @@ impl Perform for TerminalGrid {
             }
             'M' => {
                 let n = param_or(params, 0, 1);
+                self.wrap_next = false;
                 if self.cursor_row >= self.scroll_top && self.cursor_row <= self.scroll_bottom {
+                    self.cursor_col = 0;
                     let blank = self.blank_cell();
-                    for _ in 0..n {
+                    let count = n.min(self.scroll_bottom - self.cursor_row + 1);
+                    for _ in 0..count {
                         self.cells.remove(self.cursor_row);
                         self.cells.insert(self.scroll_bottom, vec![blank; self.cols]);
                     }
                 }
             }
             '@' => {
+                self.wrap_next = false;
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
+                self.clear_wide_overlap(self.cursor_row, self.cursor_col);
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
                 for _ in 0..n {
                     row.pop();
                     row.insert(self.cursor_col, blank);
                 }
+                if let Some(last) = row.last_mut() {
+                    if last.flags & FLAG_WIDE != 0 {
+                        *last = blank;
+                    }
+                }
             }
             'P' => {
+                self.wrap_next = false;
                 let n = param_or(params, 0, 1).min(self.cols - self.cursor_col);
+                self.clear_wide_overlap(self.cursor_row, self.cursor_col);
+                if self.cursor_col + n < self.cols {
+                    self.clear_wide_overlap(self.cursor_row, self.cursor_col + n);
+                }
                 let blank = self.blank_cell();
                 let row = &mut self.cells[self.cursor_row];
                 for _ in 0..n {
@@ -980,9 +1559,14 @@ impl Perform for TerminalGrid {
                 }
             }
             'X' => {
+                self.wrap_next = false;
                 let n = param_or(params, 0, 1);
                 let blank = self.blank_cell();
                 let end = (self.cursor_col + n).min(self.cols);
+                self.clear_wide_overlap(self.cursor_row, self.cursor_col);
+                if end > 0 && end < self.cols {
+                    self.clear_wide_overlap(self.cursor_row, end - 1);
+                }
                 for c in self.cursor_col..end {
                     self.cells[self.cursor_row][c] = blank;
                 }
@@ -1010,19 +1594,21 @@ impl Perform for TerminalGrid {
                 self.wrap_next = false;
             }
             's' => {
-                self.saved_cursor = (self.cursor_row, self.cursor_col);
+                self.saved_cursor = self.snapshot_cursor();
             }
             'u' => {
-                self.cursor_row = self.saved_cursor.0.min(self.rows - 1);
-                self.cursor_col = self.saved_cursor.1.min(self.cols - 1);
+                let saved = self.saved_cursor;
+                self.apply_saved_cursor(saved);
             }
             'm' => self.apply_sgr(params),
-            'n' => {
-                if param_raw(params, 0, 0) == 6 {
+            'n' => match param_raw(params, 0, 0) {
+                5 => self.pending_responses.push(b"\x1b[0n".to_vec()),
+                6 => {
                     let resp = format!("\x1b[{};{}R", self.cursor_row + 1, self.cursor_col + 1);
                     self.pending_responses.push(resp.into_bytes());
                 }
-            }
+                _ => {}
+            },
             'c' => {
                 if intermediates.is_empty() {
                     self.pending_responses.push(b"\x1b[?62;c".to_vec());
@@ -1040,23 +1626,35 @@ impl Perform for TerminalGrid {
                 self.cursor_col = 0;
                 self.line_feed();
             }
-            b'7' => self.saved_cursor = (self.cursor_row, self.cursor_col),
+            b'7' => self.saved_cursor = self.snapshot_cursor(),
             b'8' => {
-                self.cursor_row = self.saved_cursor.0.min(self.rows - 1);
-                self.cursor_col = self.saved_cursor.1.min(self.cols - 1);
+                let saved = self.saved_cursor;
+                self.apply_saved_cursor(saved);
             }
             b'c' => {
                 let cols = self.cols;
                 let rows = self.rows;
+                self.alt_cells = None;
                 self.cells = vec![vec![Cell::default(); cols]; rows];
                 self.cursor_row = 0;
                 self.cursor_col = 0;
+                self.cursor_visible = true;
+                self.saved_cursor = SavedCursor::default();
+                self.alt_saved_cursor = SavedCursor::default();
+                self.wrap_next = false;
+                self.auto_wrap = true;
+                self.insert_mode = false;
+                self.last_printed = None;
                 self.cur_fg = ColorSpec::DefaultFg;
                 self.cur_bg = ColorSpec::DefaultBg;
                 self.cur_flags = 0;
                 self.cur_hyperlink = 0;
                 self.scroll_top = 0;
                 self.scroll_bottom = rows - 1;
+                self.bracketed_paste = false;
+                self.app_cursor_keys = false;
+                self.mouse_sgr = false;
+                self.mouse_modes = 0;
             }
             _ => {}
         }
@@ -1217,5 +1815,188 @@ mod ux_tests {
         assert_eq!(hit, (6, 9, "https://example.com/docs".to_string()));
         assert!(g.url_at(0, 2).is_none());
         assert!(g.url_at(0, 11).is_none());
+    }
+
+    #[test]
+    fn link_or_path_at_detects_dirs_files_bare_ls_and_line_col() {
+        let base = std::env::temp_dir().join(format!(
+            "itsadri_link_test_{}",
+            std::process::id()
+        ));
+        let sub = base.join("sub");
+        let file = sub.join("hello.rs");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).expect("create temp sub dir");
+        std::fs::write(&file, "fn main() {}").expect("create temp file");
+
+        let mut g = TerminalGrid::new(140, 8, 100);
+        feed(&mut g, "sub  sub/  missing_name  ..\r\n");
+        feed(&mut g, "at sub/hello.rs:42:10 and b/sub/hello.rs\r\n");
+        feed(&mut g, &format!("abs {} end\r\n", sub.display()));
+        feed(&mut g, &format!("uri file://{}\r\n", file.display()));
+        feed(&mut g, "see sub/hello.rs. and https://rust-lang.org\r\n");
+
+        // Bare ls directory name & trailing slash
+        assert_eq!(
+            g.link_or_path_at(0, 1, Some(&base)),
+            Some((0, 2, ClickTarget::Directory(sub.clone())))
+        );
+        assert_eq!(
+            g.link_or_path_at(0, 6, Some(&base)),
+            Some((5, 8, ClickTarget::Directory(sub.clone())))
+        );
+        // Non-existent token returns None
+        assert!(g.link_or_path_at(0, 14, Some(&base)).is_none());
+        // Parent dir ".."
+        assert_eq!(
+            g.link_or_path_at(0, 25, Some(&base)),
+            Some((
+                25,
+                26,
+                ClickTarget::Directory(base.parent().unwrap().to_path_buf())
+            ))
+        );
+
+        // Relative path with :line:col suffix and git diff b/ prefix
+        assert_eq!(
+            g.link_or_path_at(1, 6, Some(&base)),
+            Some((3, 20, ClickTarget::File(file.clone())))
+        );
+        assert_eq!(
+            g.link_or_path_at(1, 30, Some(&base)),
+            Some((26, 39, ClickTarget::File(file.clone())))
+        );
+
+        // Absolute path (even without cwd)
+        assert_eq!(
+            g.link_or_path_at(2, 6, None),
+            Some((
+                4,
+                4 + sub.display().to_string().len() - 1,
+                ClickTarget::Directory(sub.clone())
+            ))
+        );
+
+        // file:// URL pointing to existing file
+        assert_eq!(
+            g.link_or_path_at(3, 10, None),
+            Some((
+                4,
+                4 + format!("file://{}", file.display()).len() - 1,
+                ClickTarget::File(file.clone())
+            ))
+        );
+
+        // Trailing sentence period stripped + plain URL still works
+        assert_eq!(
+            g.link_or_path_at(4, 7, Some(&base)),
+            Some((4, 15, ClickTarget::File(file.clone())))
+        );
+        assert_eq!(
+            g.link_or_path_at(4, 28, Some(&base)),
+            Some((22, 42, ClickTarget::Url("https://rust-lang.org".to_string())))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wide_chars_occupy_two_cells_wrap_at_edge_and_clean_overwrites() {
+        let mut g = TerminalGrid::new(6, 4, 10);
+        // "ab" (cols 0,1) + "中" (cols 2,3) + "c" (col 4) -> cursor at col 5
+        feed(&mut g, "ab中c");
+        assert_eq!(g.cursor_row, 0);
+        assert_eq!(g.cursor_col, 5);
+        assert_eq!(g.cells[0][2].ch, '中');
+        assert_ne!(g.cells[0][2].flags & FLAG_WIDE, 0);
+        assert_ne!(g.cells[0][3].flags & FLAG_WIDE_CONT, 0);
+        assert_eq!(g.cells[0][4].ch, 'c');
+
+        // Printing another wide char at col 5 (only 1 cell left) wraps to row 1 col 0..1
+        feed(&mut g, "文x");
+        assert_eq!(g.cells[0][5].ch, ' ');
+        assert_eq!(g.cells[1][0].ch, '文');
+        assert_ne!(g.cells[1][0].flags & FLAG_WIDE, 0);
+        assert_ne!(g.cells[1][1].flags & FLAG_WIDE_CONT, 0);
+        assert_eq!(g.cells[1][2].ch, 'x');
+        assert_eq!(g.cursor_row, 1);
+        assert_eq!(g.cursor_col, 3);
+
+        // extract_text omits continuation sentinel cells
+        assert_eq!(g.extract_text((0, 0), (1, 5)), "ab中c\n文x");
+
+        // Overwriting the right half of '中' at (0,3) clears the orphaned left half at (0,2)
+        feed(&mut g, "\x1b[1;4HZ");
+        assert_eq!(g.cells[0][2].ch, ' ');
+        assert_eq!(g.cells[0][2].flags & FLAG_WIDE, 0);
+        assert_eq!(g.cells[0][3].ch, 'Z');
+    }
+
+    #[test]
+    fn zero_width_chars_do_not_advance_cursor_or_cause_early_wrap() {
+        let mut g = TerminalGrid::new(5, 3, 10);
+        // Combining acute accent + variation selector + ZWSP must not consume cells
+        feed(&mut g, "e\u{0301}\u{26A0}\u{FE0F}ab\u{200B}c");
+        assert_eq!(g.cursor_row, 0);
+        assert_eq!(g.cursor_col, 4);
+        assert_eq!(g.extract_text((0, 0), (0, 4)), "e\u{26A0}abc");
+        assert_eq!(g.extract_text((1, 0), (1, 4)), "");
+    }
+
+    #[test]
+    fn decawm_disables_auto_wrap_at_right_margin() {
+        let mut g = TerminalGrid::new(5, 3, 10);
+        feed(&mut g, "\x1b[?7lABCDEFG");
+        assert_eq!(g.cursor_row, 0);
+        assert_eq!(g.cursor_col, 4);
+        assert_eq!(g.extract_text((0, 0), (0, 4)), "ABCDG");
+        assert_eq!(g.extract_text((1, 0), (1, 4)), "");
+
+        // Re-enabling auto-wrap resumes wrapping
+        feed(&mut g, "\x1b[?7h\r\n123456");
+        assert_eq!(g.cursor_row, 2);
+        assert_eq!(g.extract_text((1, 0), (2, 4)), "12345\n6");
+    }
+
+    #[test]
+    fn rep_cht_cbt_irm_and_il_dl_cursor_col_reset() {
+        let mut g = TerminalGrid::new(20, 4, 10);
+        // REP: repeat '─' 4 more times -> 5 dashes
+        feed(&mut g, "─\x1b[4b");
+        assert_eq!(g.cursor_col, 5);
+        assert_eq!(g.extract_text((0, 0), (0, 19)), "─────");
+
+        // CHT / CBT: advance 2 tab stops (col 5 -> 8 -> 16), then back 1 tab stop (-> 8)
+        feed(&mut g, "\x1b[2I");
+        assert_eq!(g.cursor_col, 16);
+        feed(&mut g, "\x1b[1Z");
+        assert_eq!(g.cursor_col, 8);
+
+        // IL resets cursor_col to 0 (prevents leaving huge leading gap on inserted line)
+        feed(&mut g, "\x1b[1LHi");
+        assert_eq!(g.cursor_col, 2);
+        assert_eq!(g.extract_text((0, 0), (0, 19)), "Hi");
+
+        // IRM (CSI 4 h) inserts rather than overwrites
+        feed(&mut g, "\x1b[1;2H\x1b[4hX\x1b[4l");
+        assert_eq!(g.extract_text((0, 0), (0, 19)), "HXi");
+    }
+
+    #[test]
+    fn colon_sgr_subparams_and_save_restore_cursor_preserve_state() {
+        let mut g = TerminalGrid::new(5, 3, 10);
+        // Curly underline (4:3) must NOT set italic; colon truecolor (38:2::r:g:b) must set RGB
+        feed(&mut g, "\x1b[4:3;38:2::10:20:30;58:2::255:0:0mA");
+        let cell = g.cells[0][0];
+        assert_ne!(cell.flags & FLAG_UNDERLINE, 0);
+        assert_eq!(cell.flags & FLAG_ITALIC, 0);
+        assert_eq!(cell.flags & FLAG_DIM, 0);
+        assert_eq!(cell.fg, ColorSpec::TrueColor(Rgb::new(10, 20, 30)));
+
+        // Save cursor at col 1, trigger wrap_next at col 4, then restore cursor:
+        // restored cursor must NOT wrap on the next printed char.
+        feed(&mut g, "\x1b7BCDE\x1b8Z");
+        assert_eq!(g.cursor_row, 0);
+        assert_eq!(g.cells[0][1].ch, 'Z');
     }
 }

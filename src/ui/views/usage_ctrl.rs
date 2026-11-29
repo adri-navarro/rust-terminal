@@ -9,6 +9,7 @@ use winit::keyboard::{Key, NamedKey, PhysicalKey};
 pub(crate) struct UsageTabState {
     pub(crate) open: bool,
     pub(crate) scanning: bool,
+    pub(crate) manual_scanning: bool,
     pub(crate) range: TimeRange,
     pub(crate) scroll: usize,
     pub(crate) report: Option<UsageReport>,
@@ -20,6 +21,7 @@ impl UsageTabState {
         Self {
             open: false,
             scanning: false,
+            manual_scanning: false,
             range: TimeRange::All,
             scroll: 0,
             report: None,
@@ -30,8 +32,14 @@ impl UsageTabState {
 
 
 impl TerminalApp {
-    pub(crate) fn trigger_usage_scan(&mut self) {
+    pub(crate) fn trigger_usage_scan(&mut self, manual: bool) {
+        if manual {
+            self.usage.manual_scanning = true;
+        }
         if self.usage.scanning {
+            if manual {
+                self.request_redraw();
+            }
             return;
         }
         self.usage.scanning = true;
@@ -46,7 +54,9 @@ impl TerminalApp {
                 let _ = proxy_live.send_event(UserEvent::UsageUpdated(updated));
             });
         });
-        self.request_redraw();
+        if manual || self.usage.report.is_none() {
+            self.request_redraw();
+        }
     }
 
 
@@ -156,7 +166,7 @@ impl TerminalApp {
                     self.request_redraw();
                 }
                 "r" => {
-                    self.trigger_usage_scan();
+                    self.trigger_usage_scan(true);
                     self.show_toast("Refreshing agent usage...");
                 }
                 "j" => {

@@ -78,7 +78,7 @@ pub struct FontEngine {
     pub cell_h: usize,
     pub baseline: i32,
 
-    cache: HashMap<(char, FontStyle, u32), CachedGlyph>,
+    cache: HashMap<(char, FontStyle, u32, bool), CachedGlyph>,
     // Procedural cell-filling glyphs keyed by (char, cell_w, cell_h)
     builtin_cache: HashMap<(char, usize, usize), Option<Arc<Vec<u8>>>>,
 
@@ -229,8 +229,18 @@ impl FontEngine {
     }
 
     pub fn rasterize(&mut self, ch: char, style: FontStyle, px_size: f32) -> &CachedGlyph {
+        self.rasterize_in_cells(ch, style, px_size, false)
+    }
+
+    pub fn rasterize_in_cells(
+        &mut self,
+        ch: char,
+        style: FontStyle,
+        px_size: f32,
+        wide: bool,
+    ) -> &CachedGlyph {
         let size_key = (px_size * 10.0).round() as u32;
-        let key = (ch, style, size_key);
+        let key = (ch, style, size_key, wide);
         if !self.cache.contains_key(&key) {
             // Bound glyph cache so long sessions stay lightweight
             if self.cache.len() > 4096 {
@@ -255,10 +265,11 @@ impl FontEngine {
             } else {
                 None
             };
+            let span = if wide { 2.0 } else { 1.0 };
             let glyph = match fb {
                 Some(idx) => {
                     let fb_font = self.fallbacks[idx].font.as_ref().unwrap();
-                    rasterize_fallback_glyph(&self.regular, fb_font, ch, px_size)
+                    rasterize_fallback_glyph(&self.regular, fb_font, ch, px_size, span)
                 }
                 None => {
                     let font = if style_has {
@@ -354,22 +365,24 @@ fn rasterize_ab_glyph(font: &FontVec, ch: char, px_size: f32) -> CachedGlyph {
 }
 
 /// Rasterize a glyph from a fallback font, scaled down if needed so it fits
-/// the primary font's cell, and centred horizontally within that cell.
+/// `span` cells of the primary font, and centred horizontally within that span.
 fn rasterize_fallback_glyph(
     primary: &FontVec,
     fallback: &FontVec,
     ch: char,
     px_size: f32,
+    span: f32,
 ) -> CachedGlyph {
     let cell_adv = primary
         .as_scaled(PxScale::from(px_size))
-        .h_advance(primary.glyph_id('M'));
+        .h_advance(primary.glyph_id('M'))
+        * span;
     let mut glyph = rasterize_ab_glyph(fallback, ch, px_size);
     let natural = glyph.metrics.advance_width.max(glyph.metrics.width as f32);
     if cell_adv > 0.0 && natural > cell_adv {
         glyph = rasterize_ab_glyph(fallback, ch, px_size * cell_adv / natural);
     }
-    // The ceil'd bitmap can still be a pixel wider than the cell; shrink a bit
+    // The ceil'd bitmap can still be a pixel wider than the span; shrink a bit
     // more so it never spills into the neighbour.
     let limit = cell_adv.round().max(1.0);
     let mut size = px_size

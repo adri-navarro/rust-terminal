@@ -436,6 +436,7 @@ pub const DEFAULT_DOCKER_FONT_SIZE: f32 = 18.0;
 pub const DEFAULT_SHORTCUT_DOCKER: &str = "Ctrl+D";
 pub const DEFAULT_GIT_FONT_SIZE: f32 = 18.0;
 pub const DEFAULT_SHORTCUT_GIT: &str = "Ctrl+G";
+pub const DEFAULT_AGENTS_SIDEBAR_WIDTH: usize = 264;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -461,6 +462,8 @@ pub struct Config {
     pub scrollback_lines: usize,
     pub show_tab_bar: bool,
     pub show_status_bar: bool,
+    pub show_agents_sidebar: bool,
+    pub agents_sidebar_width: usize,
     pub copy_on_select: bool,
     pub cursor_style: String, // "beam", "block", "underline"
     pub cursor_blink: bool,
@@ -493,6 +496,8 @@ impl Default for Config {
             scrollback_lines: 10_000,
             show_tab_bar: true,
             show_status_bar: true,
+            show_agents_sidebar: true,
+            agents_sidebar_width: DEFAULT_AGENTS_SIDEBAR_WIDTH,
             copy_on_select: true,
             cursor_style: "beam".to_string(),
             cursor_blink: true,

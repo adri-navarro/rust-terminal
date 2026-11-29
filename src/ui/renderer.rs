@@ -6,6 +6,9 @@ use crate::git::{GitFilter, GitSnapshot, GitSort};
 use crate::history::FuzzyMatch;
 use crate::monitor::{ProcessSort, SystemSnapshot};
 use crate::terminal::grid::{SearchMatch, TerminalGrid};
+use crate::ui::chrome::agents_sidebar::{
+    AgentsSidebarView, render_agents_sidebar, sidebar_reserved,
+};
 use crate::ui::chrome::status_bar::render_status_bar;
 use crate::ui::chrome::tab_bar::{render_tab_bar, render_util_tooltip};
 use crate::ui::docker_view::{DockerViewState, render_docker_view};
@@ -23,6 +26,7 @@ use crate::ui::widgets::toast::render_toast;
 use crate::usage::{TimeRange, UsageReport};
 
 pub use crate::ui::canvas::{Canvas, Rect};
+pub use crate::ui::chrome::agents_sidebar::{AGENT_SIDEBAR_W, AgentsSidebarView as AgentsSidebarViewModel};
 pub use crate::ui::chrome::tab_bar::{
     CommandRowHitZone, DockerContainerRowHitZone, DockerRowHitZone, STATUS_BAR_H, TAB_BAR_H,
     TabBarHitZones, UtilButton, badge_label, tab_bar_left_inset, top_reserved,
@@ -87,6 +91,7 @@ pub struct CommandsViewState<'a> {
 pub struct UsageViewState<'a> {
     pub report: Option<&'a UsageReport>,
     pub scanning: bool,
+    pub manual_scanning: bool,
     pub range: TimeRange,
     pub scroll: usize,
 }
@@ -124,6 +129,15 @@ pub struct GitViewState<'a> {
     pub dirs_form: Option<GitDirsFormView<'a>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoveredLinkView {
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub armed: bool,
+    pub is_dir: bool,
+}
+
 pub struct TabSummary {
     pub title: String,
     pub exited: bool,
@@ -151,9 +165,10 @@ pub struct HistoryPaletteView<'a> {
 pub fn viewport_bounds(width: usize, height: usize, cfg: &Config) -> (usize, usize, usize, usize) {
     let top = top_reserved(cfg);
     let bottom = if cfg.show_status_bar { STATUS_BAR_H } else { 0 };
-    let vp_x = cfg.padding_x;
+    let left = sidebar_reserved(width, cfg);
+    let vp_x = left + cfg.padding_x;
     let vp_y = top + cfg.padding_y;
-    let vp_w = width.saturating_sub(cfg.padding_x * 2);
+    let vp_w = width.saturating_sub(left + cfg.padding_x * 2);
     let vp_h = height.saturating_sub(top + bottom + cfg.padding_y * 2);
     (vp_x, vp_y, vp_w, vp_h)
 }
@@ -172,7 +187,9 @@ pub fn render_frame(
     selection: Option<((usize, usize), (usize, usize))>,
     search_matches: &[SearchMatch],
     active_match: Option<usize>,
-    hovered_link: Option<(usize, usize, usize)>,
+    hovered_link: Option<HoveredLinkView>,
+    hovered_cwd_segment: Option<usize>,
+    hover_hint: Option<&str>,
     search_bar: Option<&SearchBarView<'_>>,
     renaming_tab: Option<(usize, &str, usize, bool)>,
     cursor_blink_on: bool,
@@ -186,6 +203,8 @@ pub fn render_frame(
     active_commands_count: usize,
     docker_running: Option<usize>,
     git_dirty_count: usize,
+    agents_sidebar: Option<&AgentsSidebarView<'_>>,
+    agents_waiting_count: usize,
     toast: Option<&str>,
     hovered_util: Option<UtilButton>,
 ) -> TabBarHitZones {
@@ -209,6 +228,8 @@ pub fn render_frame(
             active_commands_count,
             docker_running,
             git_dirty_count,
+            cfg.show_agents_sidebar,
+            agents_waiting_count,
             renaming_tab,
         )
     } else {
@@ -232,6 +253,9 @@ pub fn render_frame(
     } else if let Some(uv) = usage_view {
         render_usage_view(&mut canvas, width, height, cfg, theme, font, uv, &mut hit_zones);
     } else {
+        if let Some(av) = agents_sidebar {
+            render_agents_sidebar(&mut canvas, width, height, cfg, theme, font, av, &mut hit_zones);
+        }
         let (vp_x, vp_y, vp_w, vp_h) = viewport_bounds(width, height, cfg);
         render_terminal_grid(
             &mut canvas,
@@ -273,7 +297,18 @@ pub fn render_frame(
     }
 
     if cfg.show_status_bar {
-        render_status_bar(&mut canvas, width, height, cfg, theme, font, grid);
+        render_status_bar(
+            &mut canvas,
+            width,
+            height,
+            cfg,
+            theme,
+            font,
+            grid,
+            &mut hit_zones,
+            hovered_cwd_segment,
+            hover_hint,
+        );
     }
 
     // Floating fuzzy history palette

@@ -8,9 +8,17 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 pub struct TerminalTab {
     pub grid: Arc<Mutex<TerminalGrid>>,
@@ -20,6 +28,7 @@ pub struct TerminalTab {
     child_pid: Option<u32>,
     pub exited: Arc<AtomicBool>,
     pub dirty: Arc<AtomicBool>,
+    pub last_output_ms: Arc<AtomicU64>,
     pub selection: Option<((usize, usize), (usize, usize))>,
     pub custom_title: Option<String>,
     pub has_bell: bool,
@@ -116,11 +125,13 @@ impl TerminalTab {
 
         let exited = Arc::new(AtomicBool::new(false));
         let dirty = Arc::new(AtomicBool::new(true));
+        let last_output_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
 
         let grid_clone = Arc::clone(&grid);
         let writer_clone = Arc::clone(&writer);
         let exited_clone = Arc::clone(&exited);
         let dirty_clone = Arc::clone(&dirty);
+        let last_output_clone = Arc::clone(&last_output_ms);
 
         thread::spawn(move || {
             let mut parser = vte::Parser::new();
@@ -145,6 +156,7 @@ impl TerminalTab {
                                 let _ = w.flush();
                             }
                         }
+                        last_output_clone.store(now_epoch_ms(), Ordering::Relaxed);
                         dirty_clone.store(true, Ordering::Release);
                         on_wake();
                     }
@@ -165,6 +177,7 @@ impl TerminalTab {
             child_pid,
             exited,
             dirty,
+            last_output_ms,
             selection: None,
             custom_title: None,
             has_bell: false,
@@ -195,6 +208,17 @@ impl TerminalTab {
 
     pub fn is_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
+    }
+
+    /// Seconds elapsed since the last PTY output byte was received on this tab.
+    pub fn last_output_elapsed_secs(&self) -> f64 {
+        let last = self.last_output_ms.load(Ordering::Relaxed);
+        let now = now_epoch_ms();
+        now.saturating_sub(last) as f64 / 1000.0
     }
 
     /// True if a foreground process other than the initial shell is currently controlling the PTY.

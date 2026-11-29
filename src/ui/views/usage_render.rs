@@ -37,7 +37,7 @@ pub(crate) fn render_usage_view(
     let btn_base = btn_y + sc(24).max(16);
     let mut rx = x0 + content_w;
 
-    let refresh_label = if uv.scanning { "Scanning..." } else { "Refresh" };
+    let refresh_label = if uv.manual_scanning { "Scanning..." } else { "Refresh" };
     let ref_w = font.measure_text(refresh_label, fs(17.5)) + 22;
     rx -= ref_w;
     let ref_rect = Rect {
@@ -56,7 +56,7 @@ pub(crate) fn render_usage_view(
         ref_rect.x + 11,
         btn_base,
         ref_rect.x + ref_rect.w - 4,
-        if uv.scanning { theme.fg_muted } else { theme.accent },
+        if uv.manual_scanning { theme.fg_muted } else { theme.accent },
     );
     hit_zones.usage_refresh_btn = Some(ref_rect);
 

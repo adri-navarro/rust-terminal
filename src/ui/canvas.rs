@@ -1,6 +1,6 @@
 //! Software framebuffer canvas and geometric primitives.
 
-use crate::config::Rgb;
+use crate::config::{Rgb, Theme};
 use crate::ui::font::{FontEngine, FontStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +207,7 @@ impl<'a> Canvas<'a> {
         py: i32,
         baseline: i32,
         color: Rgb,
+        wide: bool,
     ) {
         if let Some(bmp) = font.builtin_glyph(ch) {
             let (w, h) = (font.cell_w, font.cell_h);
@@ -225,7 +226,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         let size = font.size;
-        self.draw_char(font, ch, style, size, px, py + baseline, color);
+        self.draw_char_cells(font, ch, style, size, px, py + baseline, color, wide);
     }
 
     pub fn draw_char(
@@ -238,11 +239,26 @@ impl<'a> Canvas<'a> {
         baseline_y: i32,
         color: Rgb,
     ) -> i32 {
+        self.draw_char_cells(font, ch, style, px_size, x, baseline_y, color, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_char_cells(
+        &mut self,
+        font: &mut FontEngine,
+        ch: char,
+        style: FontStyle,
+        px_size: f32,
+        x: i32,
+        baseline_y: i32,
+        color: Rgb,
+        wide: bool,
+    ) -> i32 {
         if ch == ' ' || ch == '\0' {
             let g = font.rasterize(' ', style, px_size);
             return g.metrics.advance_width.round() as i32;
         }
-        let glyph = font.rasterize(ch, style, px_size);
+        let glyph = font.rasterize_in_cells(ch, style, px_size, wide);
         let gx = x + glyph.metrics.xmin;
         let gy = baseline_y - glyph.metrics.height as i32 - glyph.metrics.ymin;
         let gw = glyph.metrics.width;
@@ -349,6 +365,194 @@ impl<'a> Canvas<'a> {
         draw_ring(self, left_x as f32, top_y as f32, 2.3);
         draw_ring(self, left_x as f32, bot_y as f32, 2.3);
         draw_ring(self, right_x as f32, top_y as f32, 2.3);
+    }
+
+    /// Draws a crisp Lucide-style left sidebar panel icon centred on `(cx, cy)`.
+    pub fn draw_sidebar_icon(&mut self, cx: i32, cy: i32, color: Rgb, open: bool) {
+        let w = 16;
+        let h = 14;
+        let x = cx - w / 2;
+        let y = cy - h / 2;
+        self.stroke_rounded_rect(x, y, w, h, 3, color, 235);
+        // Vertical sidebar divider inside the box
+        let div_x = x + 5;
+        self.fill_rect_alpha(div_x, y + 1, 1, h - 2, color, 220);
+        if open {
+            // Subtle fill inside the left panel to indicate open state
+            self.fill_rect_alpha(x + 2, y + 2, 3, h - 4, color, 110);
+        }
+    }
+
+    fn draw_aa_disc(&mut self, cx: f32, cy: f32, r: f32, color: Rgb) {
+        let min_x = (cx - r - 1.5).floor() as i32;
+        let max_x = (cx + r + 1.5).ceil() as i32;
+        let min_y = (cy - r - 1.5).floor() as i32;
+        let max_y = (cy + r + 1.5).ceil() as i32;
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let d = (px as f32 - cx).hypot(py as f32 - cy);
+                let cov = (r + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    fn draw_aa_ring(&mut self, cx: f32, cy: f32, r: f32, half_w: f32, color: Rgb) {
+        let pad = r + half_w + 1.5;
+        let min_x = (cx - pad).floor() as i32;
+        let max_x = (cx + pad).ceil() as i32;
+        let min_y = (cy - pad).floor() as i32;
+        let max_y = (cy + pad).ceil() as i32;
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let d = ((px as f32 - cx).hypot(py as f32 - cy) - r).abs();
+                let cov = (half_w + 0.6 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    fn draw_aa_segment(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        half_w: f32,
+        color: Rgb,
+    ) {
+        let pad = half_w + 1.5;
+        let min_x = (x0.min(x1) - pad).floor() as i32;
+        let max_x = (x0.max(x1) + pad).ceil() as i32;
+        let min_y = (y0.min(y1) - pad).floor() as i32;
+        let max_y = (y0.max(y1) + pad).ceil() as i32;
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = vx * vx + vy * vy;
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let wx = px as f32 - x0;
+                let wy = py as f32 - y0;
+                let t = if len_sq > 1e-6 {
+                    ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = wx - t * vx;
+                let dy = wy - t * vy;
+                let d = dx.hypot(dy);
+                let cov = (half_w + 0.6 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.blend_pixel(px, py, color, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    /// Draws a crisp ~14x14 procedural icon for an AI agent centred on `(cx, cy)`.
+    pub fn draw_agent_icon(&mut self, kind: &str, cx: i32, cy: i32, theme: &Theme) {
+        let fcx = cx as f32;
+        let fcy = cy as f32;
+
+        match kind {
+            "Claude" => {
+                // Iconic terracotta 8-ray starburst
+                let col = Rgb::from_hex(0xD97757);
+                for i in 0..8 {
+                    let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+                    let len = if i % 2 == 0 { 6.0 } else { 5.2 };
+                    let x1 = fcx + angle.cos() * len;
+                    let y1 = fcy + angle.sin() * len;
+                    self.draw_aa_segment(fcx, fcy, x1, y1, 0.72, col);
+                }
+                self.draw_aa_disc(fcx, fcy, 1.7, col);
+            }
+            "Codex" => {
+                // OpenAI-inspired 6-petal hexagonal blossom
+                let col = Rgb::from_hex(0x10A37F);
+                for i in 0..6 {
+                    let angle = (i as f32) * (std::f32::consts::PI / 3.0) - std::f32::consts::FRAC_PI_6;
+                    let rx = fcx + angle.cos() * 2.55;
+                    let ry = fcy + angle.sin() * 2.55;
+                    self.draw_aa_ring(rx, ry, 2.45, 0.55, col);
+                }
+            }
+            "Gemini" => {
+                // 4-point concave sparkle with blue-to-violet gradient
+                let c_start = Rgb::from_hex(0x4285F4);
+                let c_end = Rgb::from_hex(0x9B72CB);
+                let r = 6.5f32;
+                let span = 7i32;
+                for dy in -span..=span {
+                    for dx in -span..=span {
+                        let nx = (dx as f32 / r).abs();
+                        let ny = (dy as f32 / r).abs();
+                        let v = nx.powf(0.62) + ny.powf(0.62);
+                        let cov = ((1.0 - v) * 4.5).clamp(0.0, 1.0);
+                        if cov > 0.0 {
+                            let t = (((dx + dy) as f32 / (2.0 * r)) + 0.5).clamp(0.0, 1.0);
+                            let col = c_start.blend(c_end, (t * 255.0).round() as u8);
+                            self.blend_pixel(cx + dx, cy + dy, col, (cov * 255.0).round() as u8);
+                        }
+                    }
+                }
+            }
+            "OpenCode" => {
+                // Nested geometric square mark
+                self.stroke_rounded_rect(cx - 6, cy - 6, 12, 12, 2, theme.fg, 240);
+                self.fill_rounded_rect(cx - 3, cy - 3, 6, 6, 1, theme.fg_muted, 210);
+            }
+            "Antigravity" => {
+                // Ascending delta 'A' mark with subtle crossbar
+                let col = Rgb::from_hex(0x5B8DEF);
+                let accent = Rgb::from_hex(0xA855F7);
+                self.draw_aa_segment(fcx - 4.6, fcy + 5.0, fcx, fcy - 5.2, 0.85, col);
+                self.draw_aa_segment(fcx, fcy - 5.2, fcx + 4.6, fcy + 5.0, 0.85, col);
+                self.draw_aa_segment(fcx - 2.6, fcy + 1.8, fcx + 2.6, fcy + 1.8, 0.7, accent);
+            }
+            "Aider" => {
+                // Terminal prompt ">_"
+                let col = theme.success;
+                self.draw_aa_segment(fcx - 5.0, fcy - 3.5, fcx - 1.0, fcy, 0.85, col);
+                self.draw_aa_segment(fcx - 1.0, fcy, fcx - 5.0, fcy + 3.5, 0.85, col);
+                self.draw_aa_segment(fcx + 0.5, fcy + 3.5, fcx + 5.2, fcy + 3.5, 0.85, col);
+            }
+            "Amp" => {
+                // Lightning bolt
+                let col = Rgb::from_hex(0xF59E0B);
+                self.draw_aa_segment(fcx + 1.5, fcy - 5.5, fcx - 3.0, fcy + 0.3, 0.9, col);
+                self.draw_aa_segment(fcx - 3.0, fcy + 0.3, fcx + 2.5, fcy + 0.3, 0.8, col);
+                self.draw_aa_segment(fcx + 2.5, fcy + 0.3, fcx - 1.8, fcy + 5.5, 0.9, col);
+            }
+            "Goose" => {
+                // Stacked double wing chevron
+                let col = theme.info;
+                self.draw_aa_segment(fcx - 4.8, fcy - 1.5, fcx, fcy - 4.8, 0.8, col);
+                self.draw_aa_segment(fcx, fcy - 4.8, fcx + 4.8, fcy - 1.5, 0.8, col);
+                self.draw_aa_segment(fcx - 4.8, fcy + 3.0, fcx, fcy - 0.3, 0.8, col);
+                self.draw_aa_segment(fcx, fcy - 0.3, fcx + 4.8, fcy + 3.0, 0.8, col);
+            }
+            other => {
+                // Minimal robot/agent head (Cline, Kiro, and generic fallback)
+                let col = if other == "Kiro" {
+                    Rgb::from_hex(0xA855F7)
+                } else {
+                    theme.accent
+                };
+                // Antenna
+                self.draw_aa_segment(fcx, fcy - 3.5, fcx, fcy - 5.5, 0.65, col);
+                self.draw_aa_disc(fcx, fcy - 5.6, 1.0, col);
+                // Head outline
+                self.stroke_rounded_rect(cx - 6, cy - 3, 12, 9, 3, col, 240);
+                // Eyes
+                self.draw_aa_disc(fcx - 2.3, fcy + 1.2, 1.05, col);
+                self.draw_aa_disc(fcx + 2.3, fcy + 1.2, 1.05, col);
+            }
+        }
     }
 
     pub fn draw_text_clipped(

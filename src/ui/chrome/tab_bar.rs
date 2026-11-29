@@ -1,5 +1,6 @@
 //! Top tab bar, utility buttons, macOS title-bar chrome, and hit zones.
 
+use crate::agents::AgentFilter;
 use crate::config::{Config, Theme};
 use crate::git::{GitFilter, GitSort};
 use crate::monitor::ProcessSort;
@@ -50,6 +51,7 @@ pub fn top_reserved(cfg: &Config) -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UtilButton {
+    AgentsSidebar,
     Git,
     Commands,
     Docker,
@@ -61,6 +63,7 @@ pub enum UtilButton {
 impl UtilButton {
     fn icon(self) -> Option<char> {
         match self {
+            UtilButton::AgentsSidebar => None,
             UtilButton::Git => None,
             UtilButton::Commands => Some(icon::COMMANDS),
             UtilButton::Docker => Some(icon::DOCKER),
@@ -72,6 +75,7 @@ impl UtilButton {
 
     fn name(self) -> &'static str {
         match self {
+            UtilButton::AgentsSidebar => "Agents Sidebar",
             UtilButton::Git => "Git Projects",
             UtilButton::Commands => "Commands",
             UtilButton::Docker => "Docker",
@@ -182,6 +186,15 @@ pub struct TabBarHitZones {
     pub git_ci_btn: Option<Rect>,
     pub git_pr_rows: Vec<(String, Rect)>,
     pub git_page_rows: usize,
+    pub status_cwd_segments: Vec<(std::path::PathBuf, Rect)>,
+    pub agents_sidebar_btn: Option<Rect>,
+    pub agents_sidebar_area: Option<Rect>,
+    pub agents_sidebar_resize_handle: Option<Rect>,
+    pub agents_sidebar_close_btn: Option<Rect>,
+    pub agents_filter_btns: Vec<(AgentFilter, Rect)>,
+    pub agents_stop_all_waiting_btn: Option<Rect>,
+    pub agents_stop_btns: Vec<(usize, Rect)>,
+    pub agents_rows: Vec<(usize, Rect)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +300,15 @@ impl TabBarHitZones {
             git_ci_btn: None,
             git_pr_rows: Vec::new(),
             git_page_rows: 8,
+            status_cwd_segments: Vec::new(),
+            agents_sidebar_btn: None,
+            agents_sidebar_area: None,
+            agents_sidebar_resize_handle: None,
+            agents_sidebar_close_btn: None,
+            agents_filter_btns: Vec::new(),
+            agents_stop_all_waiting_btn: None,
+            agents_stop_btns: Vec::new(),
+            agents_rows: Vec::new(),
         }
     }
 }
@@ -301,6 +323,10 @@ pub(crate) fn render_util_tooltip(
     which: UtilButton,
 ) {
     let (rect, shortcut) = match which {
+        UtilButton::AgentsSidebar => (
+            zones.agents_sidebar_btn,
+            format!("{}+B", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }),
+        ),
         UtilButton::Git => (zones.git_btn, cfg.git_shortcut().display()),
         UtilButton::Commands => (zones.commands_btn, cfg.commands_shortcut().display()),
         UtilButton::Docker => (zones.docker_btn, cfg.docker_shortcut().display()),
@@ -317,8 +343,13 @@ pub(crate) fn render_util_tooltip(
     let sz = 12.5f32;
     let tw = font.measure_text(&text, sz) + 24;
     let th = 28i32;
-    // Right-aligned to the icon, kept inside the window on both sides
-    let x = (rect.x + rect.w - tw).clamp(6, (width as i32 - tw - 6).max(6));
+    // Left-aligned for the left sidebar button, right-aligned for right-side icons
+    let raw_x = if which == UtilButton::AgentsSidebar {
+        rect.x
+    } else {
+        rect.x + rect.w - tw
+    };
+    let x = raw_x.clamp(6, (width as i32 - tw - 6).max(6));
     let y = top_reserved(cfg) as i32 + 4;
 
     canvas.draw_shadow(x, y, tw, th, 8);
@@ -344,6 +375,8 @@ pub(crate) fn render_tab_bar(
     active_commands_count: usize,
     docker_running: Option<usize>,
     git_dirty_count: usize,
+    agents_sidebar_open: bool,
+    agents_waiting_count: usize,
     renaming_tab: Option<(usize, &str, usize, bool)>,
 ) -> TabBarHitZones {
     let mut zones = TabBarHitZones::empty();
@@ -422,6 +455,7 @@ pub(crate) fn render_tab_bar(
             draw_count_badge(canvas, font, theme, &rect, count);
         }
         match which {
+            UtilButton::AgentsSidebar => {}
             UtilButton::Settings => zones.settings_btn = Some(rect),
             UtilButton::Usage => zones.usage_btn = Some(rect),
             UtilButton::Monitor => zones.monitor_btn = Some(rect),
@@ -436,6 +470,55 @@ pub(crate) fn render_tab_bar(
     let max_tabs_right = cmd_x - 46;
 
     let mut x = 10i32 + tab_bar_left_inset() as i32;
+
+    // Left sidebar toggle button (Agents menu)
+    let sb_rect = Rect {
+        x,
+        y: 6 + dy,
+        w: 32,
+        h: 32,
+    };
+    if agents_sidebar_open {
+        canvas.fill_rounded_rect(sb_rect.x, sb_rect.y, sb_rect.w, sb_rect.h, 6, theme.accent_soft, 255);
+        canvas.stroke_rounded_rect(sb_rect.x, sb_rect.y, sb_rect.w, sb_rect.h, 6, theme.accent, 170);
+    } else {
+        canvas.fill_rounded_rect(sb_rect.x, sb_rect.y, sb_rect.w, sb_rect.h, 6, theme.surface_alt, 220);
+    }
+    let sb_icon_color = if agents_sidebar_open {
+        theme.accent
+    } else if agents_waiting_count > 0 {
+        theme.warning
+    } else {
+        theme.fg_muted
+    };
+    canvas.draw_sidebar_icon(
+        sb_rect.x + sb_rect.w / 2,
+        sb_rect.y + sb_rect.h / 2,
+        sb_icon_color,
+        agents_sidebar_open,
+    );
+    if !agents_sidebar_open && agents_waiting_count > 0 {
+        let label = badge_label(agents_waiting_count);
+        let sz = 10.5f32;
+        let tw = font.measure_text(&label, sz);
+        let bh = 14;
+        let bw = (tw + 7).max(bh);
+        let bx = sb_rect.x + sb_rect.w - bw + 4;
+        let by = sb_rect.y - 3;
+        canvas.fill_rounded_rect(bx, by, bw, bh, bh / 2, theme.warning, 255);
+        canvas.draw_text_clipped(
+            font,
+            &label,
+            FontStyle::Bold,
+            sz,
+            bx + (bw - tw) / 2,
+            by + bh - 3,
+            bx + bw,
+            theme.bg,
+        );
+    }
+    zones.agents_sidebar_btn = Some(sb_rect);
+    x += sb_rect.w + 8;
     let tab_count = tabs.len().max(1) as i32;
     let avail = (max_tabs_right - x).max(120);
     let tab_w = (avail / tab_count).clamp(130, 250);

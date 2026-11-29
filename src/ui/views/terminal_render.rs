@@ -3,13 +3,13 @@
 use crate::completer::CompletionKind;
 use crate::config::{Config, Theme};
 use crate::terminal::grid::{
-    FLAG_BOLD, FLAG_DIM, FLAG_INVERSE, FLAG_ITALIC, FLAG_STRIKE, FLAG_UNDERLINE, PopupState,
-    SearchMatch, TerminalGrid,
+    FLAG_BOLD, FLAG_DIM, FLAG_INVERSE, FLAG_ITALIC, FLAG_STRIKE, FLAG_UNDERLINE, FLAG_WIDE,
+    FLAG_WIDE_CONT, PopupState, SearchMatch, TerminalGrid,
 };
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::chrome::tab_bar::{STATUS_BAR_H, TabBarHitZones, top_reserved_shown};
 use crate::ui::font::{FontEngine, FontStyle};
-use crate::ui::renderer::SearchBarView;
+use crate::ui::renderer::{HoveredLinkView, SearchBarView};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_terminal_grid(
@@ -25,7 +25,7 @@ pub(crate) fn render_terminal_grid(
     selection: Option<((usize, usize), (usize, usize))>,
     search_matches: &[SearchMatch],
     active_match: Option<usize>,
-    hovered_link: Option<(usize, usize, usize)>,
+    hovered_link: Option<HoveredLinkView>,
     cursor_blink_on: bool,
 ) {
     let cell_w = font.cell_w;
@@ -86,20 +86,34 @@ pub(crate) fn render_terminal_grid(
                 canvas.fill_rect(px, py, cell_w as i32, cell_h as i32, bg);
             }
 
-            if cell.ch != ' ' && cell.ch != '\0' {
+            if cell.ch != ' ' && cell.ch != '\0' && cell.flags & FLAG_WIDE_CONT == 0 {
                 let style = match (cell.flags & FLAG_BOLD != 0, cell.flags & FLAG_ITALIC != 0) {
                     (true, true) => FontStyle::BoldItalic,
                     (true, false) => FontStyle::Bold,
                     (false, true) => FontStyle::Italic,
                     (false, false) => FontStyle::Regular,
                 };
-                canvas.draw_cell_glyph(font, cell.ch, style, px, py, baseline, fg);
+                canvas.draw_cell_glyph(
+                    font,
+                    cell.ch,
+                    style,
+                    px,
+                    py,
+                    baseline,
+                    fg,
+                    cell.flags & FLAG_WIDE != 0,
+                );
             }
 
-            let is_link_hover = hovered_link
-                .is_some_and(|(lr, ls, le)| lr == r && c >= ls && c <= le);
-            if is_link_hover {
-                canvas.fill_rect(px, py + baseline + 2, cell_w as i32, 1, theme.info);
+            let link_hit = hovered_link
+                .filter(|hl| hl.row == r && c >= hl.start_col && c <= hl.end_col);
+            if let Some(hl) = link_hit {
+                let base_color = if hl.is_dir { theme.accent } else { theme.info };
+                if hl.armed {
+                    canvas.fill_rect(px, py + baseline + 2, cell_w as i32, 2, base_color);
+                } else {
+                    canvas.fill_rect(px, py + baseline + 2, cell_w as i32, 1, base_color.dim(theme.bg));
+                }
             } else if cell.flags & FLAG_UNDERLINE != 0 {
                 canvas.fill_rect(px, py + baseline + 2, cell_w as i32, 1, fg);
             }
@@ -115,20 +129,25 @@ pub(crate) fn render_terminal_grid(
         let cy = (vp_y + grid.cursor_row * cell_h) as i32;
         match cfg.cursor_style.as_str() {
             "block" => {
-                canvas.fill_rounded_rect(cx, cy, cell_w as i32, cell_h as i32, 2, theme.cursor, 230);
-                if let Some(row) = grid.visible_row(grid.cursor_row) {
-                    if let Some(cell) = row.get(grid.cursor_col) {
-                        if cell.ch != ' ' {
-                            canvas.draw_cell_glyph(
-                                font,
-                                cell.ch,
-                                FontStyle::Regular,
-                                cx,
-                                cy,
-                                baseline,
-                                theme.bg,
-                            );
-                        }
+                let cur_cell = grid
+                    .visible_row(grid.cursor_row)
+                    .and_then(|row| row.get(grid.cursor_col))
+                    .copied();
+                let is_wide = cur_cell.is_some_and(|c| c.flags & FLAG_WIDE != 0);
+                let bw = if is_wide { cell_w * 2 } else { cell_w } as i32;
+                canvas.fill_rounded_rect(cx, cy, bw, cell_h as i32, 2, theme.cursor, 230);
+                if let Some(cell) = cur_cell {
+                    if cell.ch != ' ' && cell.ch != '\0' && cell.flags & FLAG_WIDE_CONT == 0 {
+                        canvas.draw_cell_glyph(
+                            font,
+                            cell.ch,
+                            FontStyle::Regular,
+                            cx,
+                            cy,
+                            baseline,
+                            theme.bg,
+                            is_wide,
+                        );
                     }
                 }
             }
