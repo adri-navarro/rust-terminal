@@ -1,6 +1,8 @@
 pub mod commands_ctrl;
 pub mod commands_render;
 pub mod docker_ctrl;
+pub mod git_ctrl;
+pub mod git_render;
 pub mod history_ctrl;
 pub mod history_render;
 pub mod monitor_ctrl;

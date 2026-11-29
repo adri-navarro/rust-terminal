@@ -1,6 +1,7 @@
 //! Top tab bar, utility buttons, macOS title-bar chrome, and hit zones.
 
 use crate::config::{Config, Theme};
+use crate::git::{GitFilter, GitSort};
 use crate::monitor::ProcessSort;
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::font::{FontEngine, FontStyle, icon};
@@ -49,6 +50,7 @@ pub fn top_reserved(cfg: &Config) -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UtilButton {
+    Git,
     Commands,
     Docker,
     Monitor,
@@ -57,18 +59,20 @@ pub enum UtilButton {
 }
 
 impl UtilButton {
-    fn icon(self) -> char {
+    fn icon(self) -> Option<char> {
         match self {
-            UtilButton::Commands => icon::COMMANDS,
-            UtilButton::Docker => icon::DOCKER,
-            UtilButton::Monitor => icon::MONITOR,
-            UtilButton::Usage => icon::USAGE,
-            UtilButton::Settings => icon::SETTINGS,
+            UtilButton::Git => None,
+            UtilButton::Commands => Some(icon::COMMANDS),
+            UtilButton::Docker => Some(icon::DOCKER),
+            UtilButton::Monitor => Some(icon::MONITOR),
+            UtilButton::Usage => Some(icon::USAGE),
+            UtilButton::Settings => Some(icon::SETTINGS),
         }
     }
 
     fn name(self) -> &'static str {
         match self {
+            UtilButton::Git => "Git Projects",
             UtilButton::Commands => "Commands",
             UtilButton::Docker => "Docker",
             UtilButton::Monitor => "Monitor",
@@ -157,6 +161,21 @@ pub struct TabBarHitZones {
     pub search_next_btn: Option<Rect>,
     pub search_case_btn: Option<Rect>,
     pub search_close_btn: Option<Rect>,
+    pub git_btn: Option<Rect>,
+    pub git_refresh_btn: Option<Rect>,
+    pub git_fetch_all_btn: Option<Rect>,
+    pub git_filter_btns: Vec<(GitFilter, Rect)>,
+    pub git_sort_btns: Vec<(GitSort, Rect)>,
+    pub git_rows: Vec<(usize, Rect)>,
+    pub git_list_area: Option<Rect>,
+    pub git_open_tab_btn: Option<Rect>,
+    pub git_init_btn: Option<Rect>,
+    pub git_fetch_btn: Option<Rect>,
+    pub git_pull_btn: Option<Rect>,
+    pub git_open_gh_btn: Option<Rect>,
+    pub git_ci_btn: Option<Rect>,
+    pub git_pr_rows: Vec<(String, Rect)>,
+    pub git_page_rows: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +260,21 @@ impl TabBarHitZones {
             search_next_btn: None,
             search_case_btn: None,
             search_close_btn: None,
+            git_btn: None,
+            git_refresh_btn: None,
+            git_fetch_all_btn: None,
+            git_filter_btns: Vec::new(),
+            git_sort_btns: Vec::new(),
+            git_rows: Vec::new(),
+            git_list_area: None,
+            git_open_tab_btn: None,
+            git_init_btn: None,
+            git_fetch_btn: None,
+            git_pull_btn: None,
+            git_open_gh_btn: None,
+            git_ci_btn: None,
+            git_pr_rows: Vec::new(),
+            git_page_rows: 8,
         }
     }
 }
@@ -255,6 +289,7 @@ pub(crate) fn render_util_tooltip(
     which: UtilButton,
 ) {
     let (rect, shortcut) = match which {
+        UtilButton::Git => (zones.git_btn, cfg.git_shortcut().display()),
         UtilButton::Commands => (zones.commands_btn, cfg.commands_shortcut().display()),
         UtilButton::Docker => (zones.docker_btn, cfg.docker_shortcut().display()),
         UtilButton::Monitor => (zones.monitor_btn, cfg.monitor_shortcut().display()),
@@ -293,8 +328,10 @@ pub(crate) fn render_tab_bar(
     commands_active: bool,
     settings_active: bool,
     docker_active: bool,
+    git_active: bool,
     active_commands_count: usize,
     docker_running: Option<usize>,
+    git_dirty_count: usize,
     renaming_tab: Option<(usize, &str, usize, bool)>,
 ) -> TabBarHitZones {
     let mut zones = TabBarHitZones::empty();
@@ -332,6 +369,14 @@ pub(crate) fn render_tab_bar(
             if active_commands_count > 0 { theme.success } else { theme.fg_muted },
             active_commands_count,
         ),
+        (
+            UtilButton::Git,
+            git_active,
+            theme.accent,
+            theme.surface_alt,
+            if git_dirty_count > 0 { theme.warning } else { theme.fg_muted },
+            git_dirty_count,
+        ),
     ];
     for (which, active, accent, fill, tint, count) in buttons {
         let x = next_right - UTIL_BTN_W;
@@ -348,14 +393,19 @@ pub(crate) fn render_tab_bar(
         } else {
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6, fill, 255);
         }
-        canvas.draw_icon(
-            font,
-            which.icon(),
-            UTIL_ICON_PX,
-            rect.x + rect.w / 2,
-            rect.y + rect.h / 2,
-            if active { theme.fg } else { tint },
-        );
+        let icon_color = if active { theme.fg } else { tint };
+        if let Some(ch) = which.icon() {
+            canvas.draw_icon(
+                font,
+                ch,
+                UTIL_ICON_PX,
+                rect.x + rect.w / 2,
+                rect.y + rect.h / 2,
+                icon_color,
+            );
+        } else {
+            canvas.draw_git_branch_icon(rect.x + rect.w / 2, rect.y + rect.h / 2, icon_color);
+        }
         if count > 0 {
             draw_count_badge(canvas, font, theme, &rect, count);
         }
@@ -365,6 +415,7 @@ pub(crate) fn render_tab_bar(
             UtilButton::Monitor => zones.monitor_btn = Some(rect),
             UtilButton::Docker => zones.docker_btn = Some(rect),
             UtilButton::Commands => zones.commands_btn = Some(rect),
+            UtilButton::Git => zones.git_btn = Some(rect),
         }
         cmd_x = x;
         next_right = x - 6;
@@ -382,8 +433,13 @@ pub(crate) fn render_tab_bar(
             break;
         }
         let w = tab_w.min(max_tabs_right - x);
-        let is_active =
-            !usage_active && !monitor_active && !commands_active && !settings_active && !docker_active && idx == active_tab;
+        let is_active = !usage_active
+            && !monitor_active
+            && !commands_active
+            && !settings_active
+            && !docker_active
+            && !git_active
+            && idx == active_tab;
         let rect = Rect {
             x,
             y: 5 + dy,

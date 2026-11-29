@@ -293,6 +293,64 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draws a crisp Lucide-style Git Branch icon centred on `(cx, cy)`.
+    pub fn draw_git_branch_icon(&mut self, cx: i32, cy: i32, color: Rgb) {
+        let draw_ring = |canvas: &mut Self, rx: f32, ry: f32, r: f32| {
+            let min_x = (rx - r - 2.0).floor() as i32;
+            let max_x = (rx + r + 2.0).ceil() as i32;
+            let min_y = (ry - r - 2.0).floor() as i32;
+            let max_y = (ry + r + 2.0).ceil() as i32;
+            for py in min_y..=max_y {
+                for px in min_x..=max_x {
+                    let d = ((px as f32 - rx).hypot(py as f32 - ry) - r).abs();
+                    if d < 1.35 {
+                        let cov = ((1.35 - d) / 1.35).clamp(0.0, 1.0);
+                        canvas.blend_pixel(px, py, color, (cov * 255.0) as u8);
+                    }
+                }
+            }
+        };
+
+        let left_x = cx - 4;
+        let right_x = cx + 4;
+        let top_y = cy - 5;
+        let bot_y = cy + 5;
+
+        // Vertical stem connecting top-left and bottom-left nodes
+        self.fill_rect(left_x - 1, top_y + 2, 2, (bot_y - top_y) - 4, color);
+
+        // Smooth branch curve from top-right node down to left stem
+        for i in 0..=16 {
+            let t = i as f32 / 16.0;
+            let inv = 1.0 - t;
+            // Quadratic Bezier: P0=(right_x, top_y+2.5), P1=(right_x, bot_y-2), P2=(left_x+0.5, bot_y-2)
+            let p0x = right_x as f32;
+            let p0y = (top_y + 2) as f32;
+            let p1x = right_x as f32;
+            let p1y = (bot_y - 2) as f32;
+            let p2x = (left_x + 1) as f32;
+            let p2y = (bot_y - 2) as f32;
+            let bx = inv * inv * p0x + 2.0 * inv * t * p1x + t * t * p2x;
+            let by = inv * inv * p0y + 2.0 * inv * t * p1y + t * t * p2y;
+            for oy in -1..=1 {
+                for ox in -1..=1 {
+                    let px = bx.round() as i32 + ox;
+                    let py = by.round() as i32 + oy;
+                    let d = (px as f32 - bx).hypot(py as f32 - by);
+                    if d < 1.15 {
+                        let cov = ((1.15 - d) / 1.15).clamp(0.0, 1.0);
+                        self.blend_pixel(px, py, color, (cov * 235.0) as u8);
+                    }
+                }
+            }
+        }
+
+        // Three branch nodes
+        draw_ring(self, left_x as f32, top_y as f32, 2.3);
+        draw_ring(self, left_x as f32, bot_y as f32, 2.3);
+        draw_ring(self, right_x as f32, top_y as f32, 2.3);
+    }
+
     pub fn draw_text_clipped(
         &mut self,
         font: &mut FontEngine,

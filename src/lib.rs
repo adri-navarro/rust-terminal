@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod config;
 pub mod docker;
+pub mod git;
 pub mod history;
 pub mod monitor;
 pub mod shell;

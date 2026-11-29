@@ -3,19 +3,21 @@
 use crate::commands::{CommandEvent, expand_directory};
 use crate::config::{Config, Theme};
 use crate::docker::{CONTAINER_JOB_ID, ComposeAction, DockerEvent, RunningContainer, find_compose_file, reselect};
+use crate::git::{GitActionResult, GitSnapshot, GithubRepoInfo};
 use crate::history::HistoryStore;
 use crate::terminal::TerminalTab;
 use crate::ui::docker_view::{DockerFocus, DockerFormView, DockerViewState};
 use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
 use crate::ui::key_encoding::{encode_mouse_wheel, matches_configured_shortcut};
 use crate::ui::renderer::{
-    CommandFormField, CommandFormView, CommandsViewState, HistoryPaletteView, MonitorViewState,
-    SearchBarView, SettingsViewState, TabBarHitZones, TabSummary, UsageViewState, UtilButton,
-    render_frame, top_reserved, viewport_bounds,
+    CommandFormField, CommandFormView, CommandsViewState, GitViewState, HistoryPaletteView,
+    MonitorViewState, SearchBarView, SettingsViewState, TabBarHitZones, TabSummary, UsageViewState,
+    UtilButton, render_frame, top_reserved, viewport_bounds,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::views::commands_ctrl::{CommandFormMode, CommandsTabState};
 use crate::ui::views::docker_ctrl::{DockerFormMode, DockerTabState};
+use crate::ui::views::git_ctrl::GitTabState;
 use crate::ui::views::history_ctrl::HistoryPaletteState;
 use crate::ui::views::monitor_ctrl::MonitorTabState;
 use crate::ui::views::search_ctrl::SearchState;
@@ -51,6 +53,13 @@ pub enum UserEvent {
         name: String,
         result: Result<(), String>,
     },
+    GitUpdated(GitSnapshot),
+    GitGithubUpdated {
+        gh_available: bool,
+        gh_authenticated: bool,
+        info: std::collections::HashMap<String, GithubRepoInfo>,
+    },
+    GitActionFinished(GitActionResult),
 }
 
 
@@ -94,6 +103,7 @@ pub(crate) struct TerminalApp {
     pub(crate) commands: CommandsTabState,
     pub(crate) settings: SettingsTabState,
     pub(crate) docker: DockerTabState,
+    pub(crate) git: GitTabState,
     pub(crate) toast: Option<(String, Instant)>,
 
     pub(crate) hovered_link: Option<(usize, usize, usize, String)>,
@@ -166,6 +176,7 @@ impl TerminalApp {
             commands: CommandsTabState::new(),
             settings: SettingsTabState::new(),
             docker: DockerTabState::new(),
+            git: GitTabState::new(),
             toast: None,
             hovered_link: None,
             scroll_pixel_accum: 0.0,
@@ -307,6 +318,7 @@ impl TerminalApp {
             && !self.commands.open
             && !self.settings.open
             && !self.docker.open
+            && !self.git.open
     }
 
     pub(crate) fn update_hovered_link(&mut self) {
@@ -442,6 +454,7 @@ impl TerminalApp {
             (UtilButton::Monitor, z.monitor_btn),
             (UtilButton::Docker, z.docker_btn),
             (UtilButton::Commands, z.commands_btn),
+            (UtilButton::Git, z.git_btn),
         ]
         .into_iter()
         .find(|(_, r)| r.is_some_and(|r| r.contains(px, py)))
@@ -510,6 +523,7 @@ impl TerminalApp {
             self.commands.open = false;
             self.settings.close();
             self.docker.open = false;
+            self.git.open = false;
             let stale = self
                 .usage
                 .last_scan
@@ -530,6 +544,7 @@ impl TerminalApp {
             self.commands.open = false;
             self.settings.close();
             self.docker.open = false;
+            self.git.open = false;
             self.monitor.refresh();
         }
         self.request_redraw();
@@ -543,6 +558,7 @@ impl TerminalApp {
             self.monitor.open = false;
             self.settings.close();
             self.docker.open = false;
+            self.git.open = false;
             self.commands.clamp_selection();
         }
         self.request_redraw();
@@ -558,6 +574,7 @@ impl TerminalApp {
             self.monitor.open = false;
             self.commands.open = false;
             self.docker.open = false;
+            self.git.open = false;
         }
         self.request_redraw();
     }
@@ -570,7 +587,29 @@ impl TerminalApp {
             self.monitor.open = false;
             self.commands.open = false;
             self.settings.close();
+            self.git.open = false;
             self.trigger_container_scan();
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn toggle_git_tab(&mut self) {
+        self.git.open = !self.git.open;
+        if self.git.open {
+            self.palette.open = false;
+            self.usage.open = false;
+            self.monitor.open = false;
+            self.commands.open = false;
+            self.settings.close();
+            self.docker.open = false;
+            let stale = self
+                .git
+                .last_scan
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if self.git.snapshot.is_none() || stale {
+                self.trigger_git_scan(true);
+            }
         }
         self.request_redraw();
     }
@@ -620,6 +659,10 @@ impl TerminalApp {
             self.toggle_docker_tab();
             return true;
         }
+        if matches_configured_shortcut(self.cfg.git_shortcut(), key, physical_key, ctrl, shift, alt) {
+            self.toggle_git_tab();
+            return true;
+        }
 
         // Settings tab shortcut: Ctrl+, (Cmd+, on macOS) or F6
         if (ctrl && !alt && !shift && matches!(key, Key::Character(c) if c.as_str() == ","))
@@ -646,6 +689,10 @@ impl TerminalApp {
                 }
                 Key::Named(NamedKey::F7) => {
                     self.toggle_docker_tab();
+                    return true;
+                }
+                Key::Named(NamedKey::F8) => {
+                    self.toggle_git_tab();
                     return true;
                 }
                 _ => {}
@@ -691,7 +738,8 @@ impl TerminalApp {
             && !self.monitor.open
             && !self.commands.open
             && !self.settings.open
-            && !self.docker.open;
+            && !self.docker.open
+            && !self.git.open;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if let Ok(mut g) = t.grid.lock() {
                 if g.bell_rung {
@@ -864,9 +912,27 @@ impl TerminalApp {
         } else {
             None
         };
+        let git_view = if self.git.open {
+            Some(GitViewState {
+                snapshot: self.git.snapshot.as_ref(),
+                scanning: self.git.scanning,
+                action_running: self.git.action_running,
+                filter: self.git.filter,
+                sort: self.git.sort,
+                query: self.git.query.as_str(),
+                query_cursor: self.git.query.cursor(),
+                visible: &self.git.visible,
+                selected: self.git.selected,
+                scroll: self.git.scroll,
+                cursor_blink_on: cursor_on,
+            })
+        } else {
+            None
+        };
         let active_commands_count = self.commands.manager.active_count();
         let docker_up = self.docker.manager.up_count();
         let docker_running = (docker_up > 0).then_some(docker_up);
+        let git_dirty_count = self.git.dirty_count();
         let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
         let search_bar_view = if self.search.open {
             Some(SearchBarView {
@@ -920,8 +986,10 @@ impl TerminalApp {
                 commands_view.as_ref(),
                 settings_view.as_ref(),
                 docker_view.as_ref(),
+                git_view.as_ref(),
                 active_commands_count,
                 docker_running,
+                git_dirty_count,
                 toast_str,
                 self.hovered_util,
             );
@@ -1128,6 +1196,43 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
                 self.request_redraw();
             }
+            UserEvent::GitUpdated(snap) => {
+                let keep = self.git.selected_repo().map(|r| r.path.clone());
+                self.git.scanning = false;
+                self.git.last_scan = Some(Instant::now());
+                self.git.snapshot = Some(snap);
+                self.git.recompute_visible(keep.as_ref());
+                self.request_redraw();
+            }
+            UserEvent::GitGithubUpdated {
+                gh_available,
+                gh_authenticated,
+                info,
+            } => {
+                for (slug, gh) in &info {
+                    self.git.github_cache.insert(slug.clone(), gh.clone());
+                }
+                let keep = self.git.selected_repo().map(|r| r.path.clone());
+                if let Some(ref mut snap) = self.git.snapshot {
+                    snap.gh_available = gh_available;
+                    snap.gh_authenticated = gh_authenticated;
+                    snap.gh_loading = false;
+                    for repo in &mut snap.repos {
+                        if let Some(ref slug) = repo.github_slug {
+                            if let Some(gh) = self.git.github_cache.get(slug) {
+                                repo.github = Some(gh.clone());
+                            }
+                        }
+                    }
+                }
+                self.git.recompute_visible(keep.as_ref());
+                self.request_redraw();
+            }
+            UserEvent::GitActionFinished(res) => {
+                self.git.action_running = false;
+                self.show_toast(res.message);
+                self.trigger_git_scan(false);
+            }
         }
     }
 
@@ -1267,6 +1372,8 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     self.handle_settings_key(&event.logical_key, event.physical_key, event_loop);
                 } else if self.docker.open {
                     self.handle_docker_key(&event.logical_key, event.physical_key, text, event_loop);
+                } else if self.git.open {
+                    self.handle_git_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.commands.open {
                     self.handle_commands_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.monitor.open {
@@ -1389,12 +1496,19 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     return;
                                 }
                             }
+                            if let Some(r) = self.hit_zones.git_btn {
+                                if r.contains(px, py) {
+                                    self.toggle_git_tab();
+                                    return;
+                                }
+                            }
                             if let Some(r) = self.hit_zones.new_tab_btn {
                                 if r.contains(px, py) {
                                     self.usage.open = false;
                                     self.monitor.open = false;
                                     self.commands.open = false;
                                     self.docker.open = false;
+                                    self.git.open = false;
                                     self.settings.close();
                                     let cwd =
                                         self.tabs.get(self.active_tab).and_then(|t| t.cwd_path());
@@ -1417,6 +1531,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     self.monitor.open = false;
                                     self.commands.open = false;
                                     self.docker.open = false;
+                                    self.git.open = false;
                                     self.settings.close();
                                     self.select_tab(idx);
                                     if is_double {
@@ -1758,6 +1873,12 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             return;
                         }
 
+                        // Clicks inside full-screen Git & GitHub Projects view
+                        if self.git.open {
+                            let _ = self.handle_git_click(px, py);
+                            return;
+                        }
+
                         // Clicks inside full-screen System Monitor view
                         if self.monitor.open {
                             if let Some(r) = self.hit_zones.monitor_refresh_btn {
@@ -2031,6 +2152,22 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         }
                     }
                     self.request_redraw();
+                    return;
+                }
+                if self.git.open {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y as isize,
+                        MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as isize,
+                    };
+                    let max_scroll = self.git.visible.len().saturating_sub(1);
+                    if lines > 0 {
+                        self.git.scroll = self.git.scroll.saturating_sub(lines as usize);
+                        self.request_redraw();
+                    } else if lines < 0 {
+                        self.git.scroll =
+                            (self.git.scroll.saturating_add((-lines) as usize)).min(max_scroll);
+                        self.request_redraw();
+                    }
                     return;
                 }
                 if self.monitor.open {

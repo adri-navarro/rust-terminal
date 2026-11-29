@@ -2,6 +2,7 @@
 
 use crate::commands::ManagedCommand;
 use crate::config::{Config, Theme};
+use crate::git::{GitFilter, GitSnapshot, GitSort};
 use crate::history::FuzzyMatch;
 use crate::monitor::{ProcessSort, SystemSnapshot};
 use crate::terminal::grid::{SearchMatch, TerminalGrid};
@@ -10,6 +11,7 @@ use crate::ui::chrome::tab_bar::{render_tab_bar, render_util_tooltip};
 use crate::ui::docker_view::{DockerViewState, render_docker_view};
 use crate::ui::font::{FontEngine, FontPreset};
 use crate::ui::views::commands_render::render_commands_view;
+use crate::ui::views::git_render::render_git_view;
 use crate::ui::views::history_render::render_history_palette;
 use crate::ui::views::monitor_render::render_monitor_view;
 use crate::ui::views::settings_render::render_settings_view;
@@ -99,6 +101,20 @@ pub struct MonitorViewState<'a> {
     pub visible: &'a [usize],
 }
 
+pub struct GitViewState<'a> {
+    pub snapshot: Option<&'a GitSnapshot>,
+    pub scanning: bool,
+    pub action_running: bool,
+    pub filter: GitFilter,
+    pub sort: GitSort,
+    pub query: &'a str,
+    pub query_cursor: usize,
+    pub visible: &'a [usize],
+    pub selected: usize,
+    pub scroll: usize,
+    pub cursor_blink_on: bool,
+}
+
 pub struct TabSummary {
     pub title: String,
     pub exited: bool,
@@ -157,8 +173,10 @@ pub fn render_frame(
     commands_view: Option<&CommandsViewState<'_>>,
     settings_view: Option<&SettingsViewState<'_>>,
     docker_view: Option<&DockerViewState<'_>>,
+    git_view: Option<&GitViewState<'_>>,
     active_commands_count: usize,
     docker_running: Option<usize>,
+    git_dirty_count: usize,
     toast: Option<&str>,
     hovered_util: Option<UtilButton>,
 ) -> TabBarHitZones {
@@ -178,8 +196,10 @@ pub fn render_frame(
             commands_view.is_some(),
             settings_view.is_some(),
             docker_view.is_some(),
+            git_view.is_some(),
             active_commands_count,
             docker_running,
+            git_dirty_count,
             renaming_tab,
         )
     } else {
@@ -194,6 +214,8 @@ pub fn render_frame(
         render_settings_view(&mut canvas, width, height, cfg, theme, font, sv, &mut hit_zones);
     } else if let Some(dv) = docker_view {
         render_docker_view(&mut canvas, width, height, cfg, theme, font, dv, &mut hit_zones);
+    } else if let Some(gv) = git_view {
+        render_git_view(&mut canvas, width, height, cfg, theme, font, gv, &mut hit_zones);
     } else if let Some(cv) = commands_view {
         render_commands_view(&mut canvas, width, height, cfg, theme, font, cv, &mut hit_zones);
     } else if let Some(mv) = monitor_view {

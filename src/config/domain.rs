@@ -434,6 +434,8 @@ pub const DEFAULT_SHORTCUT_USAGE: &str = "Ctrl+U";
 pub const DEFAULT_SHORTCUT_HISTORY: &str = "Ctrl+R";
 pub const DEFAULT_DOCKER_FONT_SIZE: f32 = 18.0;
 pub const DEFAULT_SHORTCUT_DOCKER: &str = "Ctrl+D";
+pub const DEFAULT_GIT_FONT_SIZE: f32 = 18.0;
+pub const DEFAULT_SHORTCUT_GIT: &str = "Ctrl+G";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -449,6 +451,9 @@ pub struct Config {
     pub shortcut_history: String,
     pub docker_font_size: f32,
     pub shortcut_docker: String,
+    pub git_font_size: f32,
+    pub shortcut_git: String,
+    pub git_scan_roots: Vec<String>,
     pub font_path: Option<String>,
     pub line_height: f32,
     pub padding_x: usize,
@@ -478,6 +483,9 @@ impl Default for Config {
             shortcut_history: DEFAULT_SHORTCUT_HISTORY.to_string(),
             docker_font_size: DEFAULT_DOCKER_FONT_SIZE,
             shortcut_docker: DEFAULT_SHORTCUT_DOCKER.to_string(),
+            git_font_size: DEFAULT_GIT_FONT_SIZE,
+            shortcut_git: DEFAULT_SHORTCUT_GIT.to_string(),
+            git_scan_roots: Vec::new(),
             font_path: None,
             line_height: 1.25,
             padding_x: 14,
@@ -519,5 +527,10 @@ impl Config {
     pub fn docker_shortcut(&self) -> Shortcut {
         Shortcut::parse(&self.shortcut_docker)
             .unwrap_or_else(|| Shortcut::parse(DEFAULT_SHORTCUT_DOCKER).unwrap())
+    }
+
+    pub fn git_shortcut(&self) -> Shortcut {
+        Shortcut::parse(&self.shortcut_git)
+            .unwrap_or_else(|| Shortcut::parse(DEFAULT_SHORTCUT_GIT).unwrap())
     }
 }
