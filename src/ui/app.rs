@@ -134,6 +134,7 @@ pub(crate) struct TerminalApp {
     pub(crate) dragging_tab: Option<(usize, f64, bool)>,
     pub(crate) pending_close_tab: Option<(usize, Instant)>,
 
+    pub(crate) window_focused: bool,
     pub(crate) cursor_blink_on: bool,
     pub(crate) last_blink: Instant,
     pub(crate) last_input: Instant,
@@ -211,6 +212,7 @@ impl TerminalApp {
             tab_last_click: None,
             dragging_tab: None,
             pending_close_tab: None,
+            window_focused: true,
             cursor_blink_on: true,
             last_blink: Instant::now(),
             last_input: Instant::now(),
@@ -352,6 +354,15 @@ impl TerminalApp {
             && !self.settings.open
             && !self.docker.open
             && !self.git.open
+    }
+
+    pub(crate) fn terminal_cursor_focused(&self) -> bool {
+        self.window_focused
+            && self.is_terminal_visible()
+            && self.tab_rename.is_none()
+            && !self.search.open
+            && self.agents_sidebar.context_menu.is_none()
+            && self.tabs.get(self.active_tab).is_some_and(|t| !t.is_exited())
     }
 
     pub(crate) fn is_target_armed(&self, target: &ClickTarget) -> bool {
@@ -1021,6 +1032,7 @@ impl TerminalApp {
 
 
     pub(crate) fn redraw(&mut self) {
+        let terminal_cursor_focused = self.terminal_cursor_focused();
         // Check exited tabs
         let Some(ref window) = self.window else {
             return;
@@ -1156,8 +1168,8 @@ impl TerminalApp {
         } else {
             None
         };
-        let cursor_on =
-            self.cursor_blink_on || self.last_input.elapsed() < Duration::from_millis(450);
+        let cursor_on = self.window_focused
+            && (self.cursor_blink_on || self.last_input.elapsed() < Duration::from_millis(450));
         let commands_view = if self.commands.open {
             Some(CommandsViewState {
                 entries: &self.commands.manager.entries,
@@ -1347,6 +1359,7 @@ impl TerminalApp {
                 search_bar_view.as_ref(),
                 renaming_tab,
                 cursor_on,
+                terminal_cursor_focused,
                 pal_view.as_ref(),
                 usage_view.as_ref(),
                 monitor_view.as_ref(),
@@ -1650,7 +1663,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
         let now = Instant::now();
         let mut next_wake = now + Duration::from_millis(500);
 
-        if self.cfg.cursor_blink {
+        if self.cfg.cursor_blink && self.window_focused {
             let elapsed = now.duration_since(self.last_blink);
             if elapsed >= Duration::from_millis(530) {
                 self.cursor_blink_on = !self.cursor_blink_on;
@@ -1739,6 +1752,16 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             WindowEvent::CloseRequested => {
                 self.commands.manager.shutdown_foreground();
                 event_loop.exit();
+            }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if focused {
+                    self.cursor_blink_on = true;
+                    self.last_blink = Instant::now();
+                } else {
+                    self.cursor_blink_on = false;
+                }
+                self.request_redraw();
             }
             WindowEvent::Resized(new_size) => {
                 let w = new_size.width.max(1) as usize;

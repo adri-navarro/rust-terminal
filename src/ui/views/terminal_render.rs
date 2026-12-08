@@ -27,6 +27,7 @@ pub(crate) fn render_terminal_grid(
     active_match: Option<usize>,
     hovered_link: Option<HoveredLinkView>,
     cursor_blink_on: bool,
+    cursor_focused: bool,
 ) {
     let cell_w = font.cell_w;
     let cell_h = font.cell_h;
@@ -130,48 +131,61 @@ pub(crate) fn render_terminal_grid(
     }
 
     // Cursor (only when viewing live screen)
-    if grid.scroll_offset == 0 && grid.cursor_visible && (!cfg.cursor_blink || cursor_blink_on) {
+    if grid.scroll_offset == 0 && grid.cursor_visible {
         let cx = (vp_x + grid.cursor_col * cell_w) as i32;
         let cy = (vp_y + grid.cursor_row * cell_h) as i32;
-        match cfg.cursor_style.as_str() {
-            "block" => {
+        match cursor_render_mode(&cfg.cursor_style, cfg.cursor_blink, cursor_blink_on, cursor_focused) {
+            CursorRenderMode::Hidden => {}
+            CursorRenderMode::HollowBlock => {
+                // Unfocused block cursor: steady hollow outline (never blinks)
                 let cur_cell = grid
                     .visible_row(grid.cursor_row)
                     .and_then(|row| row.get(grid.cursor_col))
                     .copied();
                 let is_wide = cur_cell.is_some_and(|c| c.flags & FLAG_WIDE != 0);
                 let bw = if is_wide { cell_w * 2 } else { cell_w } as i32;
-                canvas.fill_rounded_rect(cx, cy, bw, cell_h as i32, 2, theme.cursor, 230);
-                if let Some(cell) = cur_cell {
-                    if cell.ch != ' ' && cell.ch != '\0' && cell.flags & FLAG_WIDE_CONT == 0 {
-                        canvas.draw_cell_glyph(
-                            font,
-                            cell.ch,
-                            FontStyle::Regular,
-                            cx,
-                            cy,
-                            baseline,
-                            theme.bg,
-                            is_wide,
-                        );
+                canvas.stroke_rounded_rect(cx, cy, bw, cell_h as i32, 2, theme.cursor, 140);
+            }
+            CursorRenderMode::Solid => match cfg.cursor_style.as_str() {
+                "block" => {
+                    let cur_cell = grid
+                        .visible_row(grid.cursor_row)
+                        .and_then(|row| row.get(grid.cursor_col))
+                        .copied();
+                    let is_wide = cur_cell.is_some_and(|c| c.flags & FLAG_WIDE != 0);
+                    let bw = if is_wide { cell_w * 2 } else { cell_w } as i32;
+                    canvas.fill_rounded_rect(cx, cy, bw, cell_h as i32, 2, theme.cursor, 230);
+                    if let Some(cell) = cur_cell {
+                        if cell.ch != ' ' && cell.ch != '\0' && cell.flags & FLAG_WIDE_CONT == 0 {
+                            canvas.draw_cell_glyph(
+                                font,
+                                cell.ch,
+                                FontStyle::Regular,
+                                cx,
+                                cy,
+                                baseline,
+                                theme.bg,
+                                is_wide,
+                            );
+                        }
                     }
                 }
-            }
-            "underline" => {
-                canvas.fill_rounded_rect(
-                    cx,
-                    cy + cell_h as i32 - 3,
-                    cell_w as i32,
-                    3,
-                    1,
-                    theme.cursor,
-                    255,
-                );
-            }
-            _ => {
-                // Sleek modern beam cursor
-                canvas.fill_rounded_rect(cx, cy + 1, 2, cell_h as i32 - 2, 1, theme.cursor, 255);
-            }
+                "underline" => {
+                    canvas.fill_rounded_rect(
+                        cx,
+                        cy + cell_h as i32 - 3,
+                        cell_w as i32,
+                        3,
+                        1,
+                        theme.cursor,
+                        255,
+                    );
+                }
+                _ => {
+                    // Sleek modern beam cursor
+                    canvas.fill_rounded_rect(cx, cy + 1, 2, cell_h as i32 - 2, 1, theme.cursor, 255);
+                }
+            },
         }
     }
 
@@ -441,6 +455,75 @@ pub(crate) fn render_search_bar(
         let prefix = &view.query[..view.cursor.min(view.query.len())];
         let cx = (tx + font.measure_text(prefix, 13.0)).min(max_x - 2);
         canvas.fill_rect(cx, y + 9, 2, 18, theme.cursor);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorRenderMode {
+    Hidden,
+    Solid,
+    HollowBlock,
+}
+
+pub(crate) fn cursor_render_mode(
+    cursor_style: &str,
+    cursor_blink: bool,
+    cursor_blink_on: bool,
+    cursor_focused: bool,
+) -> CursorRenderMode {
+    if cursor_focused {
+        if !cursor_blink || cursor_blink_on {
+            CursorRenderMode::Solid
+        } else {
+            CursorRenderMode::Hidden
+        }
+    } else if cursor_style == "block" {
+        CursorRenderMode::HollowBlock
+    } else {
+        CursorRenderMode::Hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfocused_cursor_never_blinks() {
+        for blink in [false, true] {
+            for blink_on in [false, true] {
+                assert_eq!(
+                    cursor_render_mode("beam", blink, blink_on, false),
+                    CursorRenderMode::Hidden
+                );
+                assert_eq!(
+                    cursor_render_mode("underline", blink, blink_on, false),
+                    CursorRenderMode::Hidden
+                );
+                assert_eq!(
+                    cursor_render_mode("block", blink, blink_on, false),
+                    CursorRenderMode::HollowBlock
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn focused_cursor_blinks_when_enabled_and_stays_solid_when_disabled() {
+        for style in ["beam", "underline", "block"] {
+            assert_eq!(
+                cursor_render_mode(style, true, true, true),
+                CursorRenderMode::Solid
+            );
+            assert_eq!(
+                cursor_render_mode(style, true, false, true),
+                CursorRenderMode::Hidden
+            );
+            assert_eq!(
+                cursor_render_mode(style, false, false, true),
+                CursorRenderMode::Solid
+            );
+        }
     }
 }
 

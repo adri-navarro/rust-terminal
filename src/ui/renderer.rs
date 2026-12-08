@@ -194,6 +194,7 @@ pub fn render_frame(
     search_bar: Option<&SearchBarView<'_>>,
     renaming_tab: Option<(usize, &str, usize, bool)>,
     cursor_blink_on: bool,
+    terminal_cursor_focused: bool,
     history_palette: Option<&HistoryPaletteView<'_>>,
     usage_view: Option<&UsageViewState<'_>>,
     monitor_view: Option<&MonitorViewState<'_>>,
@@ -273,6 +274,7 @@ pub fn render_frame(
             active_match,
             hovered_link,
             cursor_blink_on,
+            terminal_cursor_focused,
         );
 
         // Floating Tab Completion Popup (right below cursor)
