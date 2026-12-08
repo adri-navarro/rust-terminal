@@ -31,54 +31,25 @@ curl -fsSL https://github.com/adri-navarro/rust-terminal/releases/latest/downloa
 
 Quick install (macOS Apple Silicon):
 
+1. Download [`itsadri-terminal-aarch64-apple-darwin.dmg`](https://github.com/adri-navarro/rust-terminal/releases/latest/download/itsadri-terminal-aarch64-apple-darwin.dmg) from the latest release.
+2. Open the `.dmg` and drag `itsadri-terminal.app` into **Applications**.
+3. Since the build is ad-hoc signed (not notarized with an Apple Developer ID), if Gatekeeper blocks the first launch, clear the quarantine flag:
+
 ```bash
-curl -fsSL https://github.com/adri-navarro/rust-terminal/releases/latest/download/itsadri-terminal-aarch64-apple-darwin.tar.gz | tar -xz
-./itsadri-terminal
+xattr -dr com.apple.quarantine /Applications/itsadri-terminal.app
 ```
 
-Optionally move it into your `PATH` (works on Linux and macOS; make sure `~/.local/bin` is on your `PATH`):
+Optionally expose the binary on your `PATH` (for Linux, or to launch from another terminal on macOS):
 
 ```bash
+# Linux
 mkdir -p ~/.local/bin && install -m 755 itsadri-terminal ~/.local/bin/itsadri-terminal
+
+# macOS (after dragging to /Applications)
+mkdir -p ~/.local/bin && ln -sf /Applications/itsadri-terminal.app/Contents/MacOS/itsadri-terminal ~/.local/bin/itsadri-terminal
 ```
 
 > For ARM64 (`aarch64`) Linux, replace `x86_64-unknown-linux-gnu` with `aarch64-unknown-linux-gnu`.
-
-### macOS: Spotlight, Dock & Gatekeeper (optional)
-
-Spotlight and the Dock launch `.app` bundles, not bare binaries, so wrap the installed binary (`~/.local/bin/itsadri-terminal`, see above) in a minimal bundle:
-
-```bash
-# Minimal .app bundle
-mkdir -p ~/Applications/itsadri-terminal.app/Contents/MacOS
-ln -sf ~/.local/bin/itsadri-terminal ~/Applications/itsadri-terminal.app/Contents/MacOS/itsadri-terminal
-cat > ~/Applications/itsadri-terminal.app/Contents/Info.plist <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleName</key><string>itsadri-terminal</string>
-  <key>CFBundleDisplayName</key><string>itsadri-terminal</string>
-  <key>CFBundleIdentifier</key><string>dev.itsadri.terminal</string>
-  <key>CFBundleExecutable</key><string>itsadri-terminal</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>0.1.0</string>
-  <key>NSHighResolutionCapable</key><true/>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
-</dict>
-</plist>
-EOF
-
-# Register with Launch Services (Spotlight / Dock)
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ~/Applications/itsadri-terminal.app
-```
-
-If you downloaded the archive with a browser (not curl), remove the quarantine flag:
-
-```bash
-xattr -d com.apple.quarantine ~/.local/bin/itsadri-terminal 2>/dev/null || true
-```
 
 ## Build & Run (From Source)
 
