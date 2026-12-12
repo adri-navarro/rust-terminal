@@ -89,6 +89,7 @@ Run only the built-in interactive shell inside your current terminal:
 | `Ctrl+P` / `F5` | Toggle Commands tab (launch, stop & edit commands in any directory) |
 | `Ctrl+D` / `F7` | Toggle Docker tab (compose directories up/down/rebuild, running containers with rebuild and stop) |
 | `Ctrl+,` / `F6` | Toggle Settings tab (font sizes, font presets, theme, shortcuts) |
+| `Ctrl+Shift+O` | Toggle Servers tab (saved SSH servers and their commands; configurable in Settings) |
 | `Ctrl+Shift+R` | Live-reload `~/.config/itsadri-terminal/config.toml` |
 | `Shift+PageUp/Down/End` | Scroll through scrollback buffer |
 

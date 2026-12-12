@@ -881,7 +881,7 @@ fn test_embedded_icon_font_has_all_icon_glyphs() {
     use crate::ui::font::{ICON_FONT_BYTES, icon};
     use ab_glyph::{Font, FontRef};
     let font = FontRef::try_from_slice(ICON_FONT_BYTES).expect("embedded icon font should parse");
-    for ch in [icon::COMMANDS, icon::DOCKER, icon::MONITOR, icon::USAGE, icon::SETTINGS] {
+    for ch in [icon::COMMANDS, icon::DOCKER, icon::MONITOR, icon::USAGE, icon::SETTINGS, icon::SERVERS] {
         assert_ne!(font.glyph_id(ch).0, 0, "missing icon glyph U+{:04X}", ch as u32);
     }
 }
@@ -891,6 +891,9 @@ fn test_icon_rasterizes_to_visible_bitmap() {
     use crate::ui::font::{FontEngine, icon};
     let mut engine = FontEngine::new(None, 18.0, 1.25).expect("default font should load");
     let g = engine.rasterize_icon(icon::DOCKER, 18.0);
+    assert!(g.metrics.width > 8 && g.metrics.height > 8);
+    assert!(g.bitmap.iter().any(|&c| c > 0));
+    let g = engine.rasterize_icon(icon::SERVERS, 18.0);
     assert!(g.metrics.width > 8 && g.metrics.height > 8);
     assert!(g.bitmap.iter().any(|&c| c > 0));
 }
@@ -1175,4 +1178,316 @@ fn apply_text_input_key_moves_cursor_and_edits_in_place() {
         TextInputOutcome::Edited
     );
     assert_eq!(inp.as_str(), "");
+}
+
+fn sample_server() -> crate::servers::Server {
+    crate::servers::Server {
+        id: 1,
+        name: String::new(),
+        target: "me@example.com".to_string(),
+        port: None,
+        identity_file: String::new(),
+        startup_command: String::new(),
+        commands: Vec::new(),
+    }
+}
+
+#[test]
+fn test_servers_toml_round_trip_keeps_commands_and_ids() {
+    use crate::servers::ServerManager;
+    let tmp_file = std::env::temp_dir().join("itsadri_test_servers_roundtrip.toml");
+    let _ = std::fs::remove_file(&tmp_file);
+
+    let mut mgr = ServerManager::with_path(tmp_file.clone());
+    assert!(mgr.entries.is_empty());
+    assert!(mgr.load_error.is_none());
+    assert!(!tmp_file.with_file_name("itsadri_test_servers_roundtrip.toml.bak").exists());
+    let a = mgr
+        .add_server("Prod".into(), "root@prod".into(), Some(2222), "~/.ssh/id".into(), "cd /srv".into())
+        .unwrap();
+    let b = mgr
+        .add_server(String::new(), "staging".into(), None, String::new(), String::new())
+        .unwrap();
+    let c1 = mgr.add_command(a, "Logs".into(), "tail -f log".into()).unwrap();
+    let c2 = mgr.add_command(a, String::new(), "uptime".into()).unwrap();
+    let c3 = mgr.add_command(b, String::new(), "df -h".into()).unwrap();
+    assert!(mgr.add_command(a, String::new(), "  ".into()).is_err());
+
+    let mut loaded = ServerManager::with_path(tmp_file.clone());
+    assert_eq!(loaded.entries, mgr.entries);
+    let prod = loaded.find_by_id(a).unwrap();
+    assert_eq!(prod.port, Some(2222));
+    assert_eq!(prod.commands.iter().map(|c| c.id).collect::<Vec<_>>(), vec![c1, c2]);
+    assert_eq!(loaded.find_by_id(b).unwrap().commands[0].id, c3);
+
+    // New ids never collide with loaded ones.
+    let d = loaded.add_server(String::new(), "new".into(), None, String::new(), String::new()).unwrap();
+    assert!(d > a && d > b);
+    let c4 = loaded.add_command(d, String::new(), "ls".into()).unwrap();
+    assert!(c4 > c1 && c4 > c2 && c4 > c3);
+
+    // Update / delete persist and keep commands on server edit.
+    loaded.update_server(a, "Prod2".into(), "root@prod".into(), None, String::new(), String::new()).unwrap();
+    loaded.delete_command(a, c1).unwrap();
+    loaded.delete_server(b).unwrap();
+    let again = ServerManager::with_path(tmp_file.clone());
+    assert_eq!(again.entries.len(), 2);
+    assert_eq!(again.find_by_id(a).unwrap().name, "Prod2");
+    assert_eq!(again.find_by_id(a).unwrap().commands.len(), 1);
+    let _ = std::fs::remove_file(&tmp_file);
+}
+
+#[test]
+fn test_servers_toml_without_optional_keys_loads() {
+    use crate::servers::ServerManager;
+    let tmp_file = std::env::temp_dir().join("itsadri_test_servers_minimal.toml");
+    std::fs::write(
+        &tmp_file,
+        "[[servers]]\nid = 7\ntarget = \"host\"\n\n[[servers.commands]]\nid = 3\ncommand = \"ls\"\n",
+    )
+    .unwrap();
+    let mgr = ServerManager::with_path(tmp_file.clone());
+    assert_eq!(mgr.entries.len(), 1);
+    let s = &mgr.entries[0];
+    assert_eq!((s.id, s.target.as_str(), s.port), (7, "host", None));
+    assert!(s.name.is_empty() && s.identity_file.is_empty() && s.startup_command.is_empty());
+    assert_eq!(s.commands[0].id, 3);
+    let _ = std::fs::remove_file(&tmp_file);
+}
+
+#[test]
+fn test_ssh_argv_variants() {
+    use crate::servers::ssh_argv;
+    let home = Path::new("/Users/tester");
+    let mut s = sample_server();
+    assert_eq!(ssh_argv(&s, None, Some(home)), vec!["ssh", "--", "me@example.com"]);
+
+    s.port = Some(2222);
+    s.identity_file = "~/.ssh/my key".to_string();
+    assert_eq!(
+        ssh_argv(&s, None, Some(home)),
+        vec!["ssh", "-p", "2222", "-i", "/Users/tester/.ssh/my key", "--", "me@example.com"]
+    );
+
+    s.port = None;
+    s.identity_file = String::new();
+    assert_eq!(
+        ssh_argv(&s, Some("uptime -p"), Some(home)),
+        vec![
+            "ssh".to_string(),
+            "-t".into(),
+            "--".into(),
+            "me@example.com".into(),
+            "uptime -p\nexec \"${SHELL:-/bin/sh}\" -l".into(),
+        ]
+    );
+
+    // A trailing '&' or comment must not swallow the trailing exec line.
+    assert_eq!(
+        ssh_argv(&s, Some("sleep 9 &"), Some(home)).last().unwrap(),
+        "sleep 9 &\nexec \"${SHELL:-/bin/sh}\" -l"
+    );
+
+    s.startup_command = "cd /srv".to_string();
+    assert_eq!(
+        ssh_argv(&s, None, Some(home)),
+        vec!["ssh", "-t", "--", "me@example.com", "cd /srv\nexec \"${SHELL:-/bin/sh}\" -l"]
+    );
+    assert_eq!(
+        ssh_argv(&s, Some("ls"), Some(home)).last().unwrap(),
+        "cd /srv\nls\nexec \"${SHELL:-/bin/sh}\" -l"
+    );
+
+    // A dash target (e.g. from a hand-edited file) lands after "--", never as an option.
+    s.startup_command = String::new();
+    s.target = "-oProxyCommand=evil".to_string();
+    assert_eq!(ssh_argv(&s, None, Some(home)), vec!["ssh", "--", "-oProxyCommand=evil"]);
+}
+
+#[test]
+fn test_servers_unreadable_file_is_backed_up_before_overwrite() {
+    use crate::servers::ServerManager;
+    let dir = std::env::temp_dir().join("itsadri_test_servers_backup");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("servers.toml");
+    std::fs::write(&file, "this is = [not valid toml").unwrap();
+    std::fs::write(dir.join("servers.toml.bak"), "older backup").unwrap();
+
+    let mut mgr = ServerManager::with_path(file.clone());
+    assert!(mgr.load_error.is_some());
+    assert!(mgr.entries.is_empty());
+    mgr.add_server(String::new(), "host".into(), None, String::new(), String::new())
+        .unwrap();
+    assert!(mgr.load_error.is_none());
+
+    assert_eq!(std::fs::read_to_string(dir.join("servers.toml.bak")).unwrap(), "older backup");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("servers.toml.bak.1")).unwrap(),
+        "this is = [not valid toml"
+    );
+    // Second mutation must not create another backup of our own good file.
+    mgr.add_server(String::new(), "host2".into(), None, String::new(), String::new())
+        .unwrap();
+    assert!(!dir.join("servers.toml.bak.2").exists());
+    assert_eq!(ServerManager::with_path(file).entries.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_servers_duplicate_ids_are_renumbered_without_saving() {
+    use crate::servers::ServerManager;
+    let file = std::env::temp_dir().join("itsadri_test_servers_dupes.toml");
+    let content = "[[servers]]\nid = 1\ntarget = \"a\"\n\n[[servers.commands]]\nid = 5\ncommand = \"x\"\n\n[[servers.commands]]\nid = 5\ncommand = \"y\"\n\n[[servers]]\nid = 1\ntarget = \"b\"\n";
+    std::fs::write(&file, content).unwrap();
+    let mgr = ServerManager::with_path(file.clone());
+    assert!(mgr.load_error.is_none());
+    assert_eq!(mgr.entries[0].id, 1);
+    assert_eq!(mgr.entries[0].target, "a");
+    assert_ne!(mgr.entries[1].id, 1);
+    assert_eq!(mgr.entries[1].target, "b");
+    let cmds = &mgr.entries[0].commands;
+    assert_eq!(cmds[0].id, 5);
+    assert_ne!(cmds[1].id, 5);
+    assert_eq!(cmds[1].command, "y");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn test_server_display_names_and_validation() {
+    use crate::servers::{ServerCommand, ServerError};
+    let mut s = sample_server();
+    assert_eq!(s.display_name(), "me@example.com");
+    s.name = "  Prod  ".to_string();
+    assert_eq!(s.display_name(), "Prod");
+    let mut c = ServerCommand { id: 1, name: "   ".into(), command: "uptime".into() };
+    assert_eq!(c.display_name(), "uptime");
+    c.name = " Up ".into();
+    assert_eq!(c.display_name(), "Up");
+
+    assert!(s.validate().is_ok());
+    s.target = String::new();
+    assert!(matches!(s.validate(), Err(ServerError::EmptyTarget)));
+    s.target = "-oProxyCommand=x".into();
+    assert!(matches!(s.validate(), Err(ServerError::TargetStartsWithDash)));
+    s.target = "me @host".into();
+    assert!(matches!(s.validate(), Err(ServerError::TargetHasWhitespace)));
+    s.target = "host".into();
+    s.port = Some(0);
+    assert!(matches!(s.validate(), Err(ServerError::InvalidPort)));
+    s.port = Some(65535);
+    assert!(s.validate().is_ok());
+    c.command = "  ".into();
+    assert!(matches!(c.validate(), Err(ServerError::EmptyCommand)));
+}
+
+#[test]
+fn test_servers_failed_save_returns_storage_error_and_rolls_back() {
+    use crate::servers::{ServerError, ServerManager};
+    // The "file" path has a regular file as its parent directory, so every save fails.
+    let dir = std::env::temp_dir().join("itsadri_test_servers_savefail");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    let mut mgr = ServerManager::with_path(blocker.join("servers.toml"));
+    let res = mgr.add_server(String::new(), "host".into(), None, String::new(), String::new());
+    assert!(matches!(res, Err(ServerError::Storage(_))));
+    assert!(mgr.entries.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_servers_port_text_parsing() {
+    use crate::servers::ServerError;
+    use crate::ui::views::servers_ctrl::parse_port;
+    assert_eq!(parse_port("").unwrap(), None);
+    assert_eq!(parse_port("   ").unwrap(), None);
+    assert_eq!(parse_port(" 2222 ").unwrap(), Some(2222));
+    assert_eq!(parse_port("65535").unwrap(), Some(65535));
+    // Zero parses; the domain validation (Server::validate) is what rejects it.
+    assert_eq!(parse_port("0").unwrap(), Some(0));
+    for bad in ["65536", "-1", "22a", "abc", "2 2"] {
+        assert!(matches!(parse_port(bad), Err(ServerError::InvalidPort)), "{bad}");
+    }
+}
+
+#[test]
+fn test_servers_error_focuses_offending_form_field() {
+    use crate::servers::ServerError;
+    use crate::ui::views::servers_ctrl::{ServerFormKind, error_field};
+    let server = ServerFormKind::Server(None);
+    let cmd = ServerFormKind::Command { server_id: 1, edit: None };
+    assert_eq!(error_field(server, &ServerError::EmptyTarget), Some(1));
+    assert_eq!(error_field(server, &ServerError::TargetHasWhitespace), Some(1));
+    assert_eq!(error_field(server, &ServerError::TargetStartsWithDash), Some(1));
+    assert_eq!(error_field(server, &ServerError::InvalidPort), Some(2));
+    assert_eq!(error_field(cmd, &ServerError::EmptyCommand), Some(1));
+    // Storage failures are not about one field: focus stays where it is.
+    assert_eq!(error_field(server, &ServerError::Storage("x".into())), None);
+    assert_eq!(error_field(cmd, &ServerError::InvalidPort), None);
+}
+
+#[test]
+fn test_servers_selection_clamping_and_scroll_follow() {
+    use crate::ui::views::servers_ctrl::{clamp_index, scroll_for_selection};
+    assert_eq!(clamp_index(5, 0), 0);
+    assert_eq!(clamp_index(5, 3), 2);
+    assert_eq!(clamp_index(1, 3), 1);
+    // Visible window of 4 rows starting at scroll 2 covers rows 2..=5.
+    assert_eq!(scroll_for_selection(3, 2, 4), 2);
+    assert_eq!(scroll_for_selection(1, 2, 4), 1);
+    assert_eq!(scroll_for_selection(6, 2, 4), 3);
+    assert_eq!(scroll_for_selection(0, 0, 0), 0);
+}
+
+#[test]
+fn test_servers_delete_needs_a_second_matching_press() {
+    use crate::ui::renderer::ServerDeleteTarget as T;
+    use crate::ui::app::CONFIRM_WINDOW;
+    use crate::ui::views::servers_ctrl::is_delete_confirmed;
+    use std::time::Instant;
+    let now = Instant::now();
+    assert!(!is_delete_confirmed(None, T::Server(1)));
+    assert!(is_delete_confirmed(Some((T::Server(1), now)), T::Server(1)));
+    assert!(!is_delete_confirmed(Some((T::Server(1), now)), T::Server(2)));
+    assert!(!is_delete_confirmed(Some((T::Command(1), now)), T::Server(1)));
+    if let Some(old) = now.checked_sub(CONFIRM_WINDOW + std::time::Duration::from_millis(50)) {
+        assert!(!is_delete_confirmed(Some((T::Server(1), old)), T::Server(1)));
+    }
+}
+
+#[test]
+fn test_servers_shortcut_default_and_no_default_collisions() {
+    let def = Config::default();
+    assert_eq!(def.servers_shortcut().format(), "Ctrl+Shift+O");
+    assert_eq!(def.servers_font_size, def.commands_font_size);
+    // Older config.toml files without the new keys keep loading with the defaults.
+    let legacy: Config = toml::from_str("theme = \"tokyo-night\"\nshortcut_commands = \"Ctrl+P\"\n").unwrap();
+    assert_eq!(legacy.shortcut_servers, "Ctrl+Shift+O");
+    assert_eq!(legacy.servers_font_size, 18.0);
+    // A garbage value falls back to the default instead of disabling the shortcut.
+    let mut bad = Config::default();
+    bad.shortcut_servers = "nonsense".to_string();
+    assert_eq!(bad.servers_shortcut(), def.servers_shortcut());
+    // Hard-wired Ctrl+Shift letters in ui/views/terminal_ctrl.rs (copy, paste, search, rename,
+    // reload, theme, monitor, commands). Keep in sync with that file; the default must avoid them.
+    let sv_fmt = def.servers_shortcut();
+    for letter in ['c', 'v', 'f', 'e', 'r', 'k', 'p', 's'] {
+        let hard_wired = crate::config::Shortcut::parse(&format!("Ctrl+Shift+{}", letter.to_ascii_uppercase())).unwrap();
+        assert_ne!(sv_fmt, hard_wired, "Servers default collides with Ctrl+Shift+{letter}");
+    }
+    // Config reload stays Ctrl+Shift+R and no other tab shortcut equals the Servers one.
+    let sv = def.servers_shortcut();
+    for other in [
+        def.commands_shortcut(),
+        def.monitor_shortcut(),
+        def.usage_shortcut(),
+        def.docker_shortcut(),
+        def.git_shortcut(),
+        def.history_shortcut(),
+    ] {
+        assert_ne!(other, sv);
+    }
 }

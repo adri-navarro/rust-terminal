@@ -67,11 +67,8 @@ impl TerminalApp {
                 if let Some(item) = self.palette.results.get(self.palette.selected) {
                     let cmd = item.entry.command.clone();
                     self.palette.open = false;
-                    if let Some(tab) = self.tabs.get(self.active_tab) {
-                        // Clear current line (Ctrl+U), write command, execute (\r)
-                        tab.write_bytes(b"\x15");
-                        tab.write_bytes(cmd.as_bytes());
-                        tab.write_bytes(b"\r");
+                    if let Some(tab) = self.tabs.get(self.active_tab).filter(|t| !t.is_disconnected_remote()) {
+                        tab.send_command_line(&cmd);
                     }
                 } else {
                     self.palette.open = false;
@@ -81,7 +78,7 @@ impl TerminalApp {
                 if let Some(item) = self.palette.results.get(self.palette.selected) {
                     let cmd = item.entry.command.clone();
                     self.palette.open = false;
-                    if let Some(tab) = self.tabs.get(self.active_tab) {
+                    if let Some(tab) = self.tabs.get(self.active_tab).filter(|t| !t.is_disconnected_remote()) {
                         // Insert into prompt without running
                         tab.write_bytes(b"\x15");
                         tab.write_bytes(cmd.as_bytes());

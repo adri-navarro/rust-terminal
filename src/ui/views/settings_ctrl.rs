@@ -1,10 +1,11 @@
 //! Settings tab state & keyboard controller.
 
 use crate::config::{
-    Config, DEFAULT_COMMANDS_FONT_SIZE, DEFAULT_DOCKER_FONT_SIZE, DEFAULT_MONITOR_FONT_SIZE,
-    DEFAULT_SHORTCUT_COMMANDS, DEFAULT_SHORTCUT_DOCKER, DEFAULT_SHORTCUT_HISTORY,
-    DEFAULT_SHORTCUT_MONITOR, DEFAULT_SHORTCUT_USAGE, DEFAULT_TERMINAL_FONT_SIZE,
-    DEFAULT_USAGE_FONT_SIZE, Shortcut, Theme,
+    Config, DEFAULT_COMMANDS_FONT_SIZE, DEFAULT_DOCKER_FONT_SIZE, DEFAULT_ENV_FONT_SIZE,
+    DEFAULT_MONITOR_FONT_SIZE, DEFAULT_SERVERS_FONT_SIZE, DEFAULT_SHORTCUT_COMMANDS,
+    DEFAULT_SHORTCUT_DOCKER, DEFAULT_SHORTCUT_ENV, DEFAULT_SHORTCUT_HISTORY,
+    DEFAULT_SHORTCUT_MONITOR, DEFAULT_SHORTCUT_SERVERS, DEFAULT_SHORTCUT_USAGE,
+    DEFAULT_TERMINAL_FONT_SIZE, DEFAULT_USAGE_FONT_SIZE, Shortcut, Theme,
 };
 use crate::ui::app::TerminalApp;
 use crate::ui::font::FontEngine;
@@ -22,7 +23,19 @@ pub(crate) struct SettingsTabState {
 }
 
 impl SettingsTabState {
-    pub(crate) const ROW_COUNT: usize = 12;
+    /// Row layout: font-size rows `0..FONT_ROWS`, then font family, theme, then shortcuts.
+    pub(crate) const FONT_ROWS: usize = 7;
+    pub(crate) const FONT_FAMILY_ROW: usize = Self::FONT_ROWS;
+    pub(crate) const THEME_ROW: usize = Self::FONT_FAMILY_ROW + 1;
+    pub(crate) const FIRST_SHORTCUT_ROW: usize = Self::THEME_ROW + 1;
+    pub(crate) const SC_COMMANDS: usize = Self::FIRST_SHORTCUT_ROW;
+    pub(crate) const SC_DOCKER: usize = Self::FIRST_SHORTCUT_ROW + 1;
+    pub(crate) const SC_MONITOR: usize = Self::FIRST_SHORTCUT_ROW + 2;
+    pub(crate) const SC_USAGE: usize = Self::FIRST_SHORTCUT_ROW + 3;
+    pub(crate) const SC_HISTORY: usize = Self::FIRST_SHORTCUT_ROW + 4;
+    pub(crate) const SC_SERVERS: usize = Self::FIRST_SHORTCUT_ROW + 5;
+    pub(crate) const SC_ENV: usize = Self::FIRST_SHORTCUT_ROW + 6;
+    pub(crate) const ROW_COUNT: usize = Self::SC_ENV + 1;
 
     pub(crate) fn new() -> Self {
         Self {
@@ -156,6 +169,24 @@ impl TerminalApp {
                 self.cfg.commands_font_size = v;
                 ("Commands", v)
             }
+            SettingsFontTarget::Servers => {
+                let v = if delta == 0.0 {
+                    DEFAULT_SERVERS_FONT_SIZE
+                } else {
+                    (self.cfg.servers_font_size + delta).clamp(9.0, 36.0)
+                };
+                self.cfg.servers_font_size = v;
+                ("Servers", v)
+            }
+            SettingsFontTarget::Env => {
+                let v = if delta == 0.0 {
+                    DEFAULT_ENV_FONT_SIZE
+                } else {
+                    (self.cfg.env_font_size + delta).clamp(9.0, 36.0)
+                };
+                self.cfg.env_font_size = v;
+                ("Env Editor", v)
+            }
             SettingsFontTarget::Docker => {
                 let v = if delta == 0.0 {
                     DEFAULT_DOCKER_FONT_SIZE
@@ -190,12 +221,14 @@ impl TerminalApp {
 
     pub(crate) fn assign_shortcut(&mut self, target: SettingsShortcutTarget, sc: Shortcut) {
         // Check for duplicate bindings across the customizable tab shortcuts
-        let others: [(SettingsShortcutTarget, &str, Shortcut); 5] = [
+        let others: [(SettingsShortcutTarget, &str, Shortcut); 7] = [
             (SettingsShortcutTarget::Commands, "Commands", self.cfg.commands_shortcut()),
             (SettingsShortcutTarget::Docker, "Docker", self.cfg.docker_shortcut()),
             (SettingsShortcutTarget::Monitor, "Monitor", self.cfg.monitor_shortcut()),
             (SettingsShortcutTarget::Usage, "Usage", self.cfg.usage_shortcut()),
             (SettingsShortcutTarget::History, "History Search", self.cfg.history_shortcut()),
+            (SettingsShortcutTarget::Servers, "Servers", self.cfg.servers_shortcut()),
+            (SettingsShortcutTarget::Env, "Env Editor", self.cfg.env_shortcut()),
         ];
         for (other_t, other_name, other_sc) in others {
             if other_t != target && other_sc == sc {
@@ -229,6 +262,14 @@ impl TerminalApp {
             SettingsShortcutTarget::History => {
                 self.cfg.shortcut_history = formatted.clone();
                 "History Search"
+            }
+            SettingsShortcutTarget::Servers => {
+                self.cfg.shortcut_servers = formatted.clone();
+                "Servers"
+            }
+            SettingsShortcutTarget::Env => {
+                self.cfg.shortcut_env = formatted.clone();
+                "Env Editor"
             }
         };
         self.settings.recording_shortcut = None;
@@ -279,6 +320,14 @@ impl TerminalApp {
                 self.cfg.shortcut_history = DEFAULT_SHORTCUT_HISTORY.to_string();
                 ("History Search", DEFAULT_SHORTCUT_HISTORY)
             }
+            SettingsShortcutTarget::Servers => {
+                self.cfg.shortcut_servers = DEFAULT_SHORTCUT_SERVERS.to_string();
+                ("Servers", DEFAULT_SHORTCUT_SERVERS)
+            }
+            SettingsShortcutTarget::Env => {
+                self.cfg.shortcut_env = DEFAULT_SHORTCUT_ENV.to_string();
+                ("Env Editor", DEFAULT_SHORTCUT_ENV)
+            }
         };
         self.settings.recording_shortcut = None;
         self.settings.error = None;
@@ -294,12 +343,16 @@ impl TerminalApp {
         self.cfg.docker_font_size = def.docker_font_size;
         self.cfg.monitor_font_size = def.monitor_font_size;
         self.cfg.usage_font_size = def.usage_font_size;
+        self.cfg.servers_font_size = def.servers_font_size;
+        self.cfg.env_font_size = def.env_font_size;
         self.cfg.theme = def.theme.clone();
         self.cfg.shortcut_commands = def.shortcut_commands;
         self.cfg.shortcut_docker = def.shortcut_docker;
         self.cfg.shortcut_monitor = def.shortcut_monitor;
         self.cfg.shortcut_usage = def.shortcut_usage;
         self.cfg.shortcut_history = def.shortcut_history;
+        self.cfg.shortcut_servers = def.shortcut_servers;
+        self.cfg.shortcut_env = def.shortcut_env;
         self.theme = Theme::by_name(&self.cfg.theme);
         if let Ok(new_font) = FontEngine::new(
             self.cfg.font_path.as_deref(),
@@ -384,8 +437,10 @@ impl TerminalApp {
                     2 => self.adjust_view_font_size(SettingsFontTarget::Docker, -1.0),
                     3 => self.adjust_view_font_size(SettingsFontTarget::Monitor, -1.0),
                     4 => self.adjust_view_font_size(SettingsFontTarget::Usage, -1.0),
-                    5 => self.cycle_font_preset(-1),
-                    6 => {
+                    5 => self.adjust_view_font_size(SettingsFontTarget::Servers, -1.0),
+                    6 => self.adjust_view_font_size(SettingsFontTarget::Env, -1.0),
+                    SettingsTabState::FONT_FAMILY_ROW => self.cycle_font_preset(-1),
+                    SettingsTabState::THEME_ROW => {
                         let prev = Theme::prev_name(self.theme.name);
                         self.set_theme(prev);
                     }
@@ -399,36 +454,48 @@ impl TerminalApp {
                     2 => self.adjust_view_font_size(SettingsFontTarget::Docker, 1.0),
                     3 => self.adjust_view_font_size(SettingsFontTarget::Monitor, 1.0),
                     4 => self.adjust_view_font_size(SettingsFontTarget::Usage, 1.0),
-                    5 => self.cycle_font_preset(1),
-                    6 => self.cycle_theme(),
+                    5 => self.adjust_view_font_size(SettingsFontTarget::Servers, 1.0),
+                    6 => self.adjust_view_font_size(SettingsFontTarget::Env, 1.0),
+                    SettingsTabState::FONT_FAMILY_ROW => self.cycle_font_preset(1),
+                    SettingsTabState::THEME_ROW => self.cycle_theme(),
                     _ => {}
                 }
             }
             Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Space) => match self.settings.selected {
-                5 => self.cycle_font_preset(1),
-                6 => self.cycle_theme(),
-                7 => {
+                SettingsTabState::FONT_FAMILY_ROW => self.cycle_font_preset(1),
+                SettingsTabState::THEME_ROW => self.cycle_theme(),
+                SettingsTabState::SC_COMMANDS => {
                     self.settings.recording_shortcut = Some(SettingsShortcutTarget::Commands);
                     self.settings.error = None;
                     self.request_redraw();
                 }
-                8 => {
+                SettingsTabState::SC_DOCKER => {
                     self.settings.recording_shortcut = Some(SettingsShortcutTarget::Docker);
                     self.settings.error = None;
                     self.request_redraw();
                 }
-                9 => {
+                SettingsTabState::SC_MONITOR => {
                     self.settings.recording_shortcut = Some(SettingsShortcutTarget::Monitor);
                     self.settings.error = None;
                     self.request_redraw();
                 }
-                10 => {
+                SettingsTabState::SC_USAGE => {
                     self.settings.recording_shortcut = Some(SettingsShortcutTarget::Usage);
                     self.settings.error = None;
                     self.request_redraw();
                 }
-                11 => {
+                SettingsTabState::SC_HISTORY => {
                     self.settings.recording_shortcut = Some(SettingsShortcutTarget::History);
+                    self.settings.error = None;
+                    self.request_redraw();
+                }
+                SettingsTabState::SC_SERVERS => {
+                    self.settings.recording_shortcut = Some(SettingsShortcutTarget::Servers);
+                    self.settings.error = None;
+                    self.request_redraw();
+                }
+                SettingsTabState::SC_ENV => {
+                    self.settings.recording_shortcut = Some(SettingsShortcutTarget::Env);
                     self.settings.error = None;
                     self.request_redraw();
                 }
@@ -436,11 +503,13 @@ impl TerminalApp {
             },
             Key::Named(NamedKey::Backspace) | Key::Named(NamedKey::Delete) => {
                 match self.settings.selected {
-                    7 => self.reset_shortcut(SettingsShortcutTarget::Commands),
-                    8 => self.reset_shortcut(SettingsShortcutTarget::Docker),
-                    9 => self.reset_shortcut(SettingsShortcutTarget::Monitor),
-                    10 => self.reset_shortcut(SettingsShortcutTarget::Usage),
-                    11 => self.reset_shortcut(SettingsShortcutTarget::History),
+                    SettingsTabState::SC_COMMANDS => self.reset_shortcut(SettingsShortcutTarget::Commands),
+                    SettingsTabState::SC_DOCKER => self.reset_shortcut(SettingsShortcutTarget::Docker),
+                    SettingsTabState::SC_MONITOR => self.reset_shortcut(SettingsShortcutTarget::Monitor),
+                    SettingsTabState::SC_USAGE => self.reset_shortcut(SettingsShortcutTarget::Usage),
+                    SettingsTabState::SC_HISTORY => self.reset_shortcut(SettingsShortcutTarget::History),
+                    SettingsTabState::SC_SERVERS => self.reset_shortcut(SettingsShortcutTarget::Servers),
+                    SettingsTabState::SC_ENV => self.reset_shortcut(SettingsShortcutTarget::Env),
                     _ => {}
                 }
             }
@@ -487,6 +556,8 @@ impl TerminalApp {
                     2 => self.adjust_view_font_size(SettingsFontTarget::Docker, -1.0),
                     3 => self.adjust_view_font_size(SettingsFontTarget::Monitor, -1.0),
                     4 => self.adjust_view_font_size(SettingsFontTarget::Usage, -1.0),
+                    5 => self.adjust_view_font_size(SettingsFontTarget::Servers, -1.0),
+                    6 => self.adjust_view_font_size(SettingsFontTarget::Env, -1.0),
                     _ => {}
                 },
                 "+" | "=" => match self.settings.selected {
@@ -495,6 +566,8 @@ impl TerminalApp {
                     2 => self.adjust_view_font_size(SettingsFontTarget::Docker, 1.0),
                     3 => self.adjust_view_font_size(SettingsFontTarget::Monitor, 1.0),
                     4 => self.adjust_view_font_size(SettingsFontTarget::Usage, 1.0),
+                    5 => self.adjust_view_font_size(SettingsFontTarget::Servers, 1.0),
+                    6 => self.adjust_view_font_size(SettingsFontTarget::Env, 1.0),
                     _ => {}
                 },
                 "0" => match self.settings.selected {
@@ -503,6 +576,8 @@ impl TerminalApp {
                     2 => self.adjust_view_font_size(SettingsFontTarget::Docker, 0.0),
                     3 => self.adjust_view_font_size(SettingsFontTarget::Monitor, 0.0),
                     4 => self.adjust_view_font_size(SettingsFontTarget::Usage, 0.0),
+                    5 => self.adjust_view_font_size(SettingsFontTarget::Servers, 0.0),
+                    6 => self.adjust_view_font_size(SettingsFontTarget::Env, 0.0),
                     _ => {}
                 },
                 _ => {}

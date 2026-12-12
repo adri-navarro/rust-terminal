@@ -1,6 +1,9 @@
 //! Left collapsible Agents sidebar renderer (All | Waiting | Done | Working).
 
-use crate::agents::{AgentEntry, AgentFilter, AgentSource, AgentStatus, shorten_cwd};
+use crate::agents::{
+    AgentEntry, AgentFilter, AgentSource, AgentStatus, ApprovalDecision, PendingApproval,
+    match_approval_to_agent, shorten_cwd,
+};
 use crate::config::{Config, Theme};
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::chrome::tab_bar::{STATUS_BAR_H, TabBarHitZones, top_reserved};
@@ -40,6 +43,8 @@ pub struct AgentsSidebarState {
     pub prev_statuses: HashMap<u32, AgentStatus>,
     /// PIDs that transitioned `Working -> Done` while their tab wasn't focused.
     pub unread_done_pids: HashSet<u32>,
+    /// Live tool-approval prompts received over the local Unix socket.
+    pub pending_approvals: Vec<PendingApproval>,
 }
 
 impl AgentsSidebarState {
@@ -54,7 +59,17 @@ impl AgentsSidebarState {
             context_menu: None,
             prev_statuses: HashMap::new(),
             unread_done_pids: HashSet::new(),
+            pending_approvals: Vec::new(),
         }
+    }
+
+    pub fn push_approval(&mut self, approval: PendingApproval) {
+        self.pending_approvals.retain(|a| a.id != approval.id);
+        self.pending_approvals.push(approval);
+    }
+
+    pub fn dismiss_approval(&mut self, id: &str) {
+        self.pending_approvals.retain(|a| a.id != id);
     }
 
     /// Applies a fresh scan result, tracking `Working -> Done` transitions for unfocused tabs.
@@ -120,10 +135,22 @@ impl AgentsSidebarState {
     }
 
     pub fn waiting_count(&self) -> usize {
-        self.entries
+        let mut attached_indices: HashSet<usize> = HashSet::new();
+        let mut orphans = 0usize;
+        for approval in &self.pending_approvals {
+            if let Some(idx) = match_approval_to_agent(approval, &self.entries) {
+                attached_indices.insert(idx);
+            } else {
+                orphans += 1;
+            }
+        }
+        let agent_waiting = self
+            .entries
             .iter()
-            .filter(|e| e.status == AgentStatus::Waiting)
-            .count()
+            .enumerate()
+            .filter(|(i, e)| e.status == AgentStatus::Waiting || attached_indices.contains(i))
+            .count();
+        agent_waiting + orphans
     }
 
     pub fn clamp_scroll(&mut self) {
@@ -158,6 +185,7 @@ pub struct AgentsSidebarView<'a> {
     pub scanning: bool,
     pub stopping_pids: &'a HashSet<u32>,
     pub unread_done_pids: &'a HashSet<u32>,
+    pub pending_approvals: &'a [PendingApproval],
     pub resize_highlight: bool,
     pub context_menu: Option<&'a AgentContextMenu>,
 }
@@ -182,6 +210,102 @@ fn truncate_left_to_width(font: &mut FontEngine, text: &str, px_size: f32, max_w
     }
     let tail: String = chars[start..].iter().collect();
     format!("…{tail}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_approval_buttons(
+    canvas: &mut Canvas<'_>,
+    font: &mut FontEngine,
+    theme: &Theme,
+    approval_id: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    hit_zones: &mut TabBarHitZones,
+) {
+    let btn_gap = 6i32;
+    let btn_w = (w - btn_gap) / 2;
+    let approve_rect = Rect { x, y, w: btn_w, h };
+    let deny_rect = Rect {
+        x: x + btn_w + btn_gap,
+        y,
+        w: (w - btn_gap) - btn_w,
+        h,
+    };
+
+    canvas.fill_rounded_rect(
+        approve_rect.x,
+        approve_rect.y,
+        approve_rect.w,
+        approve_rect.h,
+        6,
+        theme.success.dim(theme.bg),
+        240,
+    );
+    canvas.stroke_rounded_rect(
+        approve_rect.x,
+        approve_rect.y,
+        approve_rect.w,
+        approve_rect.h,
+        6,
+        theme.success,
+        200,
+    );
+    let ok_lbl = "Approve";
+    let ok_tw = font.measure_text(ok_lbl, 11.5);
+    canvas.draw_text_clipped(
+        font,
+        ok_lbl,
+        FontStyle::Bold,
+        11.5,
+        approve_rect.x + ((approve_rect.w - ok_tw) / 2).max(4),
+        approve_rect.y + 17,
+        approve_rect.x + approve_rect.w - 4,
+        theme.success,
+    );
+
+    canvas.fill_rounded_rect(
+        deny_rect.x,
+        deny_rect.y,
+        deny_rect.w,
+        deny_rect.h,
+        6,
+        theme.danger.dim(theme.bg),
+        240,
+    );
+    canvas.stroke_rounded_rect(
+        deny_rect.x,
+        deny_rect.y,
+        deny_rect.w,
+        deny_rect.h,
+        6,
+        theme.danger,
+        200,
+    );
+    let no_lbl = "Deny";
+    let no_tw = font.measure_text(no_lbl, 11.5);
+    canvas.draw_text_clipped(
+        font,
+        no_lbl,
+        FontStyle::Bold,
+        11.5,
+        deny_rect.x + ((deny_rect.w - no_tw) / 2).max(4),
+        deny_rect.y + 17,
+        deny_rect.x + deny_rect.w - 4,
+        theme.danger,
+    );
+
+    hit_zones.agents_approval_btns.push((
+        approval_id.to_string(),
+        ApprovalDecision::Allow,
+        approve_rect,
+    ));
+    hit_zones.agents_approval_btns.push((
+        approval_id.to_string(),
+        ApprovalDecision::Deny,
+        deny_rect,
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -232,6 +356,25 @@ pub(crate) fn render_agents_sidebar(
     let pad = 10i32;
     let inner_w = sb_w - pad * 2 - 1;
 
+    // Match each pending approval to its owning agent card; keep unmatched ones as fallback cards.
+    let mut attached: HashMap<usize, Vec<&PendingApproval>> = HashMap::new();
+    let mut orphan_approvals: Vec<&PendingApproval> = Vec::new();
+    for approval in view.pending_approvals {
+        if let Some(idx) = match_approval_to_agent(approval, view.entries) {
+            attached.entry(idx).or_default().push(approval);
+        } else {
+            orphan_approvals.push(approval);
+        }
+    }
+
+    let effective_status = |idx: usize, entry: &AgentEntry| -> AgentStatus {
+        if attached.contains_key(&idx) {
+            AgentStatus::Waiting
+        } else {
+            entry.status
+        }
+    };
+
     // ── Header ───────────────────────────────────────────────────────────────
     let header_y = top + 8;
     let header_h = 26i32;
@@ -239,17 +382,21 @@ pub(crate) fn render_agents_sidebar(
     let waiting_count = view
         .entries
         .iter()
-        .filter(|e| e.status == AgentStatus::Waiting)
-        .count();
+        .enumerate()
+        .filter(|(i, e)| effective_status(*i, e) == AgentStatus::Waiting)
+        .count()
+        + orphan_approvals.len();
     let done_count = view
         .entries
         .iter()
-        .filter(|e| e.status == AgentStatus::Done)
+        .enumerate()
+        .filter(|(i, e)| effective_status(*i, e) == AgentStatus::Done)
         .count();
     let working_count = view
         .entries
         .iter()
-        .filter(|e| e.status == AgentStatus::Working)
+        .enumerate()
+        .filter(|(i, e)| effective_status(*i, e) == AgentStatus::Working)
         .count();
 
     let title_x = canvas.draw_text_clipped(
@@ -398,11 +545,18 @@ pub(crate) fn render_agents_sidebar(
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| view.filter.matches(e.status))
+        .filter(|(i, e)| view.filter.matches(effective_status(*i, e)))
         .collect();
 
+    let show_orphans = matches!(view.filter, AgentFilter::All | AgentFilter::Waiting);
+    let visible_orphans: &[&PendingApproval] = if show_orphans {
+        &orphan_approvals
+    } else {
+        &[]
+    };
+
     let list_bottom = top + sb_h - 8;
-    if filtered.is_empty() {
+    if filtered.is_empty() && visible_orphans.is_empty() {
         let empty_msg = match view.filter {
             AgentFilter::All => {
                 if view.scanning {
@@ -449,15 +603,111 @@ pub(crate) fn render_agents_sidebar(
     let start_idx = view.scroll.min(filtered.len().saturating_sub(1));
 
     let mut y = list_top + 4;
-    for &(entry_idx, entry) in filtered.iter().skip(start_idx) {
-        if y + card_h > list_bottom {
+
+    // ── Unmatched (Orphan) Pending Approval Cards (fallback only) ────────────
+    let orphan_card_h = 84i32;
+    for approval in visible_orphans {
+        if y + orphan_card_h > list_bottom {
             break;
         }
         let card = Rect {
             x: pad,
             y,
             w: inner_w,
-            h: card_h,
+            h: orphan_card_h,
+        };
+        canvas.fill_rounded_rect(card.x, card.y, card.w, card.h, 8, theme.surface_alt, 245);
+        canvas.stroke_rounded_rect(card.x, card.y, card.w, card.h, 8, theme.warning, 220);
+
+        let badge = "Approve?";
+        let pill_sz = 10.5f32;
+        let pill_tw = font.measure_text(badge, pill_sz);
+        let pill_w = pill_tw + 12;
+        let pill_h = 17i32;
+        let pill_x = card.x + card.w - pill_w - 8;
+        let pill_y = card.y + 7;
+        canvas.fill_rounded_rect(
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            8,
+            theme.warning.dim(theme.bg),
+            235,
+        );
+        canvas.draw_text_clipped(
+            font,
+            badge,
+            FontStyle::Bold,
+            pill_sz,
+            pill_x + 6,
+            pill_y + 12,
+            pill_x + pill_w - 4,
+            theme.warning,
+        );
+
+        let header_title = if approval.project.is_empty() {
+            approval.tool.clone()
+        } else {
+            format!("{} · {}", approval.tool, approval.project)
+        };
+        canvas.draw_text_clipped(
+            font,
+            &header_title,
+            FontStyle::Bold,
+            12.0,
+            card.x + 10,
+            card.y + 19,
+            pill_x - 6,
+            theme.fg,
+        );
+
+        let cmd_text = if approval.command.is_empty() {
+            approval.reason.as_str()
+        } else {
+            approval.command.as_str()
+        };
+        canvas.draw_text_clipped(
+            font,
+            cmd_text,
+            FontStyle::Regular,
+            11.5,
+            card.x + 10,
+            card.y + 39,
+            card.x + card.w - 10,
+            theme.info,
+        );
+
+        draw_approval_buttons(
+            canvas,
+            font,
+            theme,
+            &approval.id,
+            card.x + 10,
+            card.y + 50,
+            card.w - 20,
+            25,
+            hit_zones,
+        );
+
+        y += orphan_card_h + card_gap;
+    }
+
+    for &(entry_idx, entry) in filtered.iter().skip(start_idx) {
+        let entry_approvals = attached
+            .get(&entry_idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_approval = !entry_approvals.is_empty();
+        let this_card_h = if has_approval { card_h + 58 } else { card_h };
+        if y + this_card_h > list_bottom {
+            break;
+        }
+        let card = Rect {
+            x: pad,
+            y,
+            w: inner_w,
+            h: this_card_h,
         };
 
         let is_active_tab = matches!(
@@ -468,12 +718,13 @@ pub(crate) fn render_agents_sidebar(
             .context_menu
             .is_some_and(|m| m.pid == entry.pid);
         let is_stopping = view.stopping_pids.contains(&entry.pid);
+        let eff_status = effective_status(entry_idx, entry);
         let is_unread_done =
-            entry.status == AgentStatus::Done && view.unread_done_pids.contains(&entry.pid);
+            eff_status == AgentStatus::Done && view.unread_done_pids.contains(&entry.pid);
         let status_color = if is_stopping {
             theme.fg_muted
         } else {
-            match entry.status {
+            match eff_status {
                 AgentStatus::Waiting => theme.warning,
                 AgentStatus::Done => theme.info,
                 AgentStatus::Working => theme.success,
@@ -485,7 +736,9 @@ pub(crate) fn render_agents_sidebar(
         } else {
             theme.surface_alt
         };
-        let card_border = if is_active_tab || is_menu_target {
+        let card_border = if has_approval {
+            theme.warning
+        } else if is_active_tab || is_menu_target {
             theme.accent
         } else if is_unread_done {
             theme.info
@@ -494,7 +747,15 @@ pub(crate) fn render_agents_sidebar(
         };
 
         canvas.fill_rounded_rect(card.x, card.y, card.w, card.h, 8, card_bg, 230);
-        canvas.stroke_rounded_rect(card.x, card.y, card.w, card.h, 8, card_border, 175);
+        canvas.stroke_rounded_rect(
+            card.x,
+            card.y,
+            card.w,
+            card.h,
+            8,
+            card_border,
+            if has_approval { 225 } else { 175 },
+        );
 
         // Row 1: Agent icon + Agent name + right-aligned Status pill
         let icon_cx = card.x + 17;
@@ -503,10 +764,12 @@ pub(crate) fn render_agents_sidebar(
 
         let status_label = if is_stopping {
             "Stopping…"
+        } else if has_approval {
+            "Approve?"
         } else if is_unread_done {
             "• Done"
         } else {
-            entry.status.label()
+            eff_status.label()
         };
         let pill_sz = 10.5f32;
         let pill_tw = font.measure_text(status_label, pill_sz);
@@ -573,8 +836,44 @@ pub(crate) fn render_agents_sidebar(
             theme.fg_muted,
         );
 
+        // Row 4 + 5 (embedded inside this agent card): pending approval command & Approve/Deny
+        if let Some(approval) = entry_approvals.first() {
+            canvas.fill_rect(card.x + 10, card.y + 62, card.w - 20, 1, theme.border);
+            let raw_cmd = if approval.command.is_empty() {
+                approval.reason.as_str()
+            } else {
+                approval.command.as_str()
+            };
+            let cmd_label = if entry_approvals.len() > 1 {
+                format!("(+{}) {raw_cmd}", entry_approvals.len() - 1)
+            } else {
+                raw_cmd.to_string()
+            };
+            canvas.draw_text_clipped(
+                font,
+                &cmd_label,
+                FontStyle::Regular,
+                11.5,
+                card.x + 10,
+                card.y + 78,
+                card.x + card.w - 10,
+                theme.fg,
+            );
+            draw_approval_buttons(
+                canvas,
+                font,
+                theme,
+                &approval.id,
+                card.x + 10,
+                card.y + 87,
+                card.w - 20,
+                25,
+                hit_zones,
+            );
+        }
+
         hit_zones.agents_rows.push((entry_idx, card));
-        y += row_step;
+        y += this_card_h + card_gap;
     }
 
     // Subtle scrollbar if there are more agents than fit
@@ -880,6 +1179,7 @@ mod tests {
             scanning: false,
             stopping_pids: &stopping,
             unread_done_pids: &unread_done,
+            pending_approvals: &[],
             resize_highlight: false,
             context_menu: Some(&menu_tab),
         };

@@ -4,6 +4,7 @@ use crate::config::{Config, Theme};
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::chrome::tab_bar::{STATUS_BAR_H, TabBarHitZones, top_reserved};
 use crate::ui::font::{FontEngine, FontStyle};
+use crate::ui::views::settings_ctrl::SettingsTabState;
 use crate::ui::renderer::{SettingsFontTarget, SettingsShortcutTarget, SettingsViewState};
 
 #[allow(clippy::too_many_arguments)]
@@ -112,7 +113,22 @@ pub(crate) fn render_settings_view(
             cfg.usage_font_size,
             4usize,
         ),
+        (
+            SettingsFontTarget::Servers,
+            "Servers",
+            "Saved SSH servers & their commands",
+            cfg.servers_font_size,
+            5usize,
+        ),
+        (
+            SettingsFontTarget::Env,
+            "Env Editor",
+            "Saved .env files & inline key/value editor",
+            cfg.env_font_size,
+            6usize,
+        ),
     ];
+    debug_assert_eq!(font_rows.len(), SettingsTabState::FONT_ROWS);
 
     let font_row_h = 46i32;
     let font_card_h = 44 + (font_rows.len() as i32) * font_row_h + 10;
@@ -272,7 +288,7 @@ pub(crate) fn render_settings_view(
 
     // --- CARD 2: FONT FAMILY ---
     let font_fam_card_h = 104i32;
-    let font_fam_sel = sv.selected == 5;
+    let font_fam_sel = sv.selected == SettingsTabState::FONT_FAMILY_ROW;
     {
         let top_y = cur_y + scroll_px - body_top;
         hit_zones.settings_row_spans.push((top_y, top_y + font_fam_card_h));
@@ -410,7 +426,7 @@ pub(crate) fn render_settings_view(
 
     // --- CARD 3: THEME ---
     let theme_card_h = 104i32;
-    let theme_sel = sv.selected == 6;
+    let theme_sel = sv.selected == SettingsTabState::THEME_ROW;
     {
         let top_y = cur_y + scroll_px - body_top;
         hit_zones.settings_row_spans.push((top_y, top_y + theme_card_h));
@@ -524,31 +540,43 @@ pub(crate) fn render_settings_view(
             SettingsShortcutTarget::Commands,
             "Commands Tab",
             cfg.commands_shortcut().display(),
-            7usize,
+            SettingsTabState::SC_COMMANDS,
         ),
         (
             SettingsShortcutTarget::Docker,
             "Docker Tab",
             cfg.docker_shortcut().display(),
-            8usize,
+            SettingsTabState::SC_DOCKER,
         ),
         (
             SettingsShortcutTarget::Monitor,
             "Monitor Tab",
             cfg.monitor_shortcut().display(),
-            9usize,
+            SettingsTabState::SC_MONITOR,
         ),
         (
             SettingsShortcutTarget::Usage,
             "Usage Tab",
             cfg.usage_shortcut().display(),
-            10usize,
+            SettingsTabState::SC_USAGE,
         ),
         (
             SettingsShortcutTarget::History,
             "History Search",
             cfg.history_shortcut().display(),
-            11usize,
+            SettingsTabState::SC_HISTORY,
+        ),
+        (
+            SettingsShortcutTarget::Servers,
+            "Servers Tab",
+            cfg.servers_shortcut().display(),
+            SettingsTabState::SC_SERVERS,
+        ),
+        (
+            SettingsShortcutTarget::Env,
+            "Env Editor Tab",
+            cfg.env_shortcut().display(),
+            SettingsTabState::SC_ENV,
         ),
     ];
 

@@ -118,6 +118,19 @@ impl TerminalApp {
             self.request_redraw();
             return;
         }
+        if self.servers.open {
+            if let Some(form) = self.servers.form.as_mut() {
+                let clean = text.replace(['\r', '\n'], " ");
+                let active = form.active.min(form.inputs.len().saturating_sub(1));
+                if form.inputs[active].insert_filtered(&clean) {
+                    form.error = None;
+                }
+                self.last_input = Instant::now();
+                self.cursor_blink_on = true;
+                self.request_redraw();
+            }
+            return;
+        }
         if self.commands.open {
             if let Some(ref mut form) = self.commands.form {
                 let clean = text.replace(['\r', '\n'], " ");
@@ -161,7 +174,7 @@ impl TerminalApp {
             self.request_redraw();
             return;
         }
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab).filter(|t| !t.is_disconnected_remote()) {
             tab.selection = None;
             let bracketed = tab
                 .grid
@@ -415,6 +428,16 @@ impl TerminalApp {
         // On macOS, Cmd combos are app-level only; never type them into the PTY.
         if self.super_held() {
             return;
+        }
+
+        // A disconnected SSH tab has no PTY to talk to: Enter reconnects, other keys are ignored.
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            if tab.is_disconnected_remote() {
+                if matches!(key, Key::Named(NamedKey::Enter)) && !ctrl && !alt {
+                    self.reconnect_server_tab(self.active_tab);
+                }
+                return;
+            }
         }
 
         // --- Forward key to active PTY ---

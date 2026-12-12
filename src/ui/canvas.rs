@@ -367,6 +367,34 @@ impl<'a> Canvas<'a> {
         draw_ring(self, right_x as f32, top_y as f32, 2.3);
     }
 
+    /// Draws a crisp Lucide-style Key icon centred on `(cx, cy)` for the `.env` Editor tab.
+    pub fn draw_env_icon(&mut self, cx: i32, cy: i32, color: Rgb) {
+        // Key bow (ring) on the left
+        let rx = (cx - 4) as f32;
+        let ry = cy as f32;
+        let r = 3.6f32;
+        let min_x = (rx - r - 2.0).floor() as i32;
+        let max_x = (rx + r + 2.0).ceil() as i32;
+        let min_y = (ry - r - 2.0).floor() as i32;
+        let max_y = (ry + r + 2.0).ceil() as i32;
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let d = ((px as f32 - rx).hypot(py as f32 - ry) - r).abs();
+                if d < 1.25 {
+                    let cov = ((1.25 - d) / 1.25).clamp(0.0, 1.0);
+                    self.blend_pixel(px, py, color, (cov * 255.0) as u8);
+                }
+            }
+        }
+        // Horizontal shaft extending right from the ring
+        let shaft_x = cx;
+        let shaft_w = 8;
+        self.fill_rect(shaft_x, cy - 1, shaft_w, 2, color);
+        // Two key teeth pointing down
+        self.fill_rect(cx + 4, cy + 1, 2, 3, color);
+        self.fill_rect(cx + 7, cy + 1, 2, 4, color);
+    }
+
     /// Draws a crisp Lucide-style left sidebar panel icon centred on `(cx, cy)`.
     pub fn draw_sidebar_icon(&mut self, cx: i32, cy: i32, color: Rgb, open: bool) {
         let w = 16;

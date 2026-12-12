@@ -32,6 +32,8 @@ pub struct TerminalTab {
     pub selection: Option<((usize, usize), (usize, usize))>,
     pub custom_title: Option<String>,
     pub has_bell: bool,
+    /// Id of the saved SSH server this tab connects to; `None` for normal tabs.
+    pub server_id: Option<u64>,
 }
 
 impl Drop for TerminalTab {
@@ -49,19 +51,10 @@ impl TerminalTab {
         max_scrollback: usize,
         shell_override: Option<&str>,
         initial_cwd: Option<&Path>,
+        approval_sock: Option<&Path>,
         on_wake: impl Fn() + Send + 'static,
     ) -> Result<Self, TerminalError> {
-        let pty_system = native_pty_system();
-        let pair = pty_system
-            .openpty(PtySize {
-                rows: rows as u16,
-                cols: cols as u16,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| TerminalError::OpenPty(e.to_string()))?;
-
-        let mut cmd = if let Some(shell_cmd) = shell_override {
+        let cmd = if let Some(shell_cmd) = shell_override {
             let mut parts = shell_cmd.split_whitespace();
             let prog = parts.next().unwrap_or("/bin/sh");
             let mut cb = CommandBuilder::new(prog);
@@ -75,6 +68,47 @@ impl TerminalTab {
             cb.arg("--shell");
             cb
         };
+        Self::spawn_command(cols, rows, max_scrollback, cmd, initial_cwd, approval_sock, on_wake)
+    }
+
+    /// Spawns `argv[0]` with `argv[1..]` as its arguments directly in the PTY
+    /// (no shell in between and no whitespace splitting).
+    pub fn spawn_program(
+        cols: usize,
+        rows: usize,
+        max_scrollback: usize,
+        argv: &[String],
+        initial_cwd: Option<&Path>,
+        on_wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, TerminalError> {
+        let Some((prog, args)) = argv.split_first() else {
+            return Err(TerminalError::SpawnShell("empty argv".to_string()));
+        };
+        let mut cmd = CommandBuilder::new(prog);
+        for arg in args {
+            cmd.arg(arg);
+        }
+        Self::spawn_command(cols, rows, max_scrollback, cmd, initial_cwd, None, on_wake)
+    }
+
+    fn spawn_command(
+        cols: usize,
+        rows: usize,
+        max_scrollback: usize,
+        mut cmd: CommandBuilder,
+        initial_cwd: Option<&Path>,
+        approval_sock: Option<&Path>,
+        on_wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, TerminalError> {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: rows as u16,
+                cols: cols as u16,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| TerminalError::OpenPty(e.to_string()))?;
 
         if let Some(cwd) = initial_cwd {
             if cwd.is_dir() {
@@ -87,6 +121,9 @@ impl TerminalTab {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("ITSADRI_TERMINAL", "1");
+        if let Some(sock) = approval_sock {
+            cmd.env("ITSADRI_APPROVAL_SOCK", sock);
+        }
 
         // Finder/Dock-launched apps have no locale; default to UTF-8.
         #[cfg(target_os = "macos")]
@@ -181,6 +218,7 @@ impl TerminalTab {
             selection: None,
             custom_title: None,
             has_bell: false,
+            server_id: None,
         })
     }
 
@@ -194,6 +232,23 @@ impl TerminalTab {
             let _ = w.write_all(bytes);
             let _ = w.flush();
         }
+    }
+
+    /// Clears the prompt line (Ctrl+U), types `cmd` and presses Enter.
+    pub fn send_command_line(&self, cmd: &str) {
+        self.write_bytes(b"\x15");
+        self.write_bytes(cmd.as_bytes());
+        self.write_bytes(b"\r");
+    }
+
+    /// An SSH session tab whose ssh process is still running.
+    pub fn is_live_remote(&self) -> bool {
+        self.server_id.is_some() && !self.is_exited()
+    }
+
+    /// An SSH session tab whose ssh process has ended; it has no PTY to talk to.
+    pub fn is_disconnected_remote(&self) -> bool {
+        self.server_id.is_some() && self.is_exited()
     }
 
     pub fn resize(&self, cols: usize, rows: usize) {

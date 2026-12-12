@@ -1,7 +1,8 @@
 //! Window lifecycle, `winit` event loop, and view routing.
 
 use crate::agents::{
-    AgentEntry, AgentSource, TabProbeInput, scan_agents, shorten_cwd, stop_agent_pid,
+    AgentEntry, AgentSource, ApprovalEvent, ApprovalServer, PendingApproval, TabProbeInput,
+    scan_agents, shorten_cwd, stop_agent_pid,
 };
 use crate::commands::{CommandEvent, expand_directory};
 use crate::config::{Config, Theme};
@@ -18,14 +19,16 @@ use crate::ui::docker_view::{DockerFocus, DockerFormView, DockerViewState};
 use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
 use crate::ui::key_encoding::{encode_mouse_wheel, matches_configured_shortcut};
 use crate::ui::renderer::{
-    CommandFormField, CommandFormView, CommandsViewState, GitDirsFormView, GitViewState,
-    HistoryPaletteView, HoveredLinkView, MonitorViewState, STATUS_BAR_H, SearchBarView,
-    SettingsViewState, TabBarHitZones, TabSummary, UsageViewState, UtilButton, render_frame,
-    top_reserved, viewport_bounds,
+    CommandFormField, CommandFormView, CommandsViewState, EnvViewState, GitDirsFormView,
+    GitViewState, HistoryPaletteView, HoveredLinkView, MonitorViewState, STATUS_BAR_H,
+    SearchBarView, ServersViewState, SettingsViewState, TabBarHitZones, TabSummary, UsageViewState,
+    UtilButton, render_frame, top_reserved, viewport_bounds,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::views::commands_ctrl::{CommandFormMode, CommandsTabState};
 use crate::ui::views::docker_ctrl::{DockerFormMode, DockerTabState};
+use crate::ui::views::env_ctrl::EnvTabState;
+use crate::ui::views::servers_ctrl::{ServersTabState, connected_server_ids};
 use crate::ui::views::git_ctrl::GitTabState;
 use crate::ui::views::history_ctrl::HistoryPaletteState;
 use crate::ui::views::monitor_ctrl::MonitorTabState;
@@ -75,6 +78,8 @@ pub enum UserEvent {
         name: String,
         result: Result<(), String>,
     },
+    ApprovalRequested(PendingApproval),
+    ApprovalDismissed(String),
 }
 
 
@@ -82,6 +87,10 @@ pub struct AppOptions {
     pub shell_override: Option<String>,
     pub theme_override: Option<String>,
 }
+
+/// How long a first press stays armed waiting for the confirming second press
+/// (tab close with a running process, Servers delete).
+pub(crate) const CONFIRM_WINDOW: Duration = Duration::from_secs(4);
 
 pub(crate) struct TerminalApp {
     pub(crate) proxy: EventLoopProxy<UserEvent>,
@@ -116,10 +125,13 @@ pub(crate) struct TerminalApp {
     pub(crate) usage: UsageTabState,
     pub(crate) monitor: MonitorTabState,
     pub(crate) commands: CommandsTabState,
+    pub(crate) servers: ServersTabState,
+    pub(crate) env: EnvTabState,
     pub(crate) settings: SettingsTabState,
     pub(crate) docker: DockerTabState,
     pub(crate) git: GitTabState,
     pub(crate) agents_sidebar: AgentsSidebarState,
+    pub(crate) approval_server: Option<ApprovalServer>,
     pub(crate) resizing_agents_sidebar: bool,
     pub(crate) hovered_agents_resize: bool,
     pub(crate) toast: Option<(String, Instant)>,
@@ -167,6 +179,16 @@ impl TerminalApp {
             let _ = prewarm_proxy.send_event(UserEvent::UsageUpdated(report));
         });
 
+        let approval_proxy = proxy.clone();
+        let approval_server = ApprovalServer::start(move |ev| match ev {
+            ApprovalEvent::Requested(req) => {
+                let _ = approval_proxy.send_event(UserEvent::ApprovalRequested(req));
+            }
+            ApprovalEvent::Dismissed(id) => {
+                let _ = approval_proxy.send_event(UserEvent::ApprovalDismissed(id));
+            }
+        });
+
         Ok(Self {
             proxy,
             cfg,
@@ -196,10 +218,13 @@ impl TerminalApp {
             usage: UsageTabState::new(),
             monitor: MonitorTabState::new(),
             commands: CommandsTabState::new(),
+            servers: ServersTabState::new(),
+            env: EnvTabState::new(),
             settings: SettingsTabState::new(),
             docker: DockerTabState::new(),
             git: GitTabState::new(),
             agents_sidebar: AgentsSidebarState::new(),
+            approval_server,
             resizing_agents_sidebar: false,
             hovered_agents_resize: false,
             toast: None,
@@ -228,21 +253,31 @@ impl TerminalApp {
         (cols, rows)
     }
 
-    pub(crate) fn spawn_tab(&mut self, cwd: Option<PathBuf>) -> bool {
-        let (cols, rows) = self.grid_dims();
+    /// Callback a PTY reader thread calls to ask the event loop for a redraw (coalesced).
+    pub(crate) fn pty_wake_fn(&self) -> impl Fn() + Send + 'static {
         let proxy = self.proxy.clone();
         let wake_pending = Arc::clone(&self.pty_wake_pending);
+        move || {
+            if !wake_pending.swap(true, Ordering::AcqRel) {
+                let _ = proxy.send_event(UserEvent::PtyWake);
+            }
+        }
+    }
+
+    pub(crate) fn spawn_tab(&mut self, cwd: Option<PathBuf>) -> bool {
+        let (cols, rows) = self.grid_dims();
+        let approval_sock = self
+            .approval_server
+            .as_ref()
+            .map(|s| s.socket_path().to_path_buf());
         match TerminalTab::spawn(
             cols,
             rows,
             self.cfg.scrollback_lines,
             self.cfg.shell.as_deref(),
             cwd.as_deref(),
-            move || {
-                if !wake_pending.swap(true, Ordering::AcqRel) {
-                    let _ = proxy.send_event(UserEvent::PtyWake);
-                }
-            },
+            approval_sock.as_deref(),
+            self.pty_wake_fn(),
         ) {
             Ok(tab) => {
                 self.tabs.push(tab);
@@ -351,6 +386,8 @@ impl TerminalApp {
             && !self.usage.open
             && !self.monitor.open
             && !self.commands.open
+            && !self.servers.open
+            && !self.env.open
             && !self.settings.open
             && !self.docker.open
             && !self.git.open
@@ -461,6 +498,9 @@ impl TerminalApp {
     }
 
     pub(crate) fn cd_to_path(&mut self, path: &std::path::Path) {
+        if self.tabs.get(self.active_tab).is_some_and(|t| t.is_disconnected_remote()) {
+            return;
+        }
         let cmd = format!("cd {}\r", shell_escape_path(path));
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             if let Ok(mut g) = tab.grid.lock() {
@@ -609,10 +649,16 @@ impl TerminalApp {
         // Guard against accidentally closing a tab with a running foreground process.
         let confirmed = self
             .pending_close_tab
-            .is_some_and(|(pidx, t)| pidx == idx && t.elapsed() < Duration::from_secs(4));
-        if !confirmed && self.tabs[idx].has_foreground_child() {
+            .is_some_and(|(pidx, t)| pidx == idx && t.elapsed() < CONFIRM_WINDOW);
+        // A live SSH session always asks first, even when the remote side is idle.
+        let live_remote = self.tabs[idx].is_live_remote();
+        if !confirmed && (live_remote || self.tabs[idx].has_foreground_child()) {
             self.pending_close_tab = Some((idx, Instant::now()));
-            self.show_toast("Process running — close again to confirm");
+            self.show_toast(if live_remote {
+                "SSH session open — close again to confirm"
+            } else {
+                "Process running — close again to confirm"
+            });
             return;
         }
         self.pending_close_tab = None;
@@ -655,7 +701,9 @@ impl TerminalApp {
             (UtilButton::Monitor, z.monitor_btn),
             (UtilButton::Docker, z.docker_btn),
             (UtilButton::Commands, z.commands_btn),
+            (UtilButton::Servers, z.servers_btn),
             (UtilButton::Git, z.git_btn),
+            (UtilButton::Env, z.env_btn),
         ]
         .into_iter()
         .find(|(_, r)| r.is_some_and(|r| r.contains(px, py)))
@@ -722,6 +770,8 @@ impl TerminalApp {
             self.palette.open = false;
             self.monitor.open = false;
             self.commands.open = false;
+            self.servers.open = false;
+            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
@@ -743,6 +793,8 @@ impl TerminalApp {
             self.palette.open = false;
             self.usage.open = false;
             self.commands.open = false;
+            self.servers.open = false;
+            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
@@ -760,7 +812,29 @@ impl TerminalApp {
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
+            self.servers.open = false;
+            self.env.open = false;
             self.commands.clamp_selection();
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn toggle_servers_tab(&mut self) {
+        self.servers.open = !self.servers.open;
+        if self.servers.open {
+            self.palette.open = false;
+            self.usage.open = false;
+            self.monitor.open = false;
+            self.commands.open = false;
+            self.settings.close();
+            self.docker.open = false;
+            self.git.open = false;
+            self.env.open = false;
+            self.servers.pending_delete = None;
+            self.servers.clamp_selection();
+            if let Some(err) = self.servers.manager.load_error.clone() {
+                self.show_toast(format!("Could not read servers.toml: {err}"));
+            }
         }
         self.request_redraw();
     }
@@ -774,6 +848,8 @@ impl TerminalApp {
             self.usage.open = false;
             self.monitor.open = false;
             self.commands.open = false;
+            self.servers.open = false;
+            self.env.open = false;
             self.docker.open = false;
             self.git.open = false;
         }
@@ -787,6 +863,8 @@ impl TerminalApp {
             self.usage.open = false;
             self.monitor.open = false;
             self.commands.open = false;
+            self.servers.open = false;
+            self.env.open = false;
             self.settings.close();
             self.git.open = false;
             self.trigger_container_scan();
@@ -801,6 +879,8 @@ impl TerminalApp {
             self.usage.open = false;
             self.monitor.open = false;
             self.commands.open = false;
+            self.servers.open = false;
+            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
             let stale = self
@@ -824,6 +904,8 @@ impl TerminalApp {
             self.usage.open = false;
             self.monitor.open = false;
             self.commands.open = false;
+            self.servers.open = false;
+            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
@@ -968,6 +1050,14 @@ impl TerminalApp {
             self.toggle_commands_tab();
             return true;
         }
+        if matches_configured_shortcut(self.cfg.servers_shortcut(), key, physical_key, ctrl, shift, alt) {
+            self.toggle_servers_tab();
+            return true;
+        }
+        if matches_configured_shortcut(self.cfg.env_shortcut(), key, physical_key, ctrl, shift, alt) {
+            self.toggle_env_tab();
+            return true;
+        }
         if matches_configured_shortcut(self.cfg.monitor_shortcut(), key, physical_key, ctrl, shift, alt) {
             self.toggle_monitor_tab();
             return true;
@@ -1066,6 +1156,8 @@ impl TerminalApp {
             && !self.usage.open
             && !self.monitor.open
             && !self.commands.open
+            && !self.servers.open
+            && !self.env.open
             && !self.settings.open
             && !self.docker.open
             && !self.git.open;
@@ -1083,9 +1175,13 @@ impl TerminalApp {
             }
         }
 
+        // Expire an armed Servers delete confirmation (same 4s window as tab close).
+        self.servers.expire_pending_delete();
+        self.env.expire_pending();
+
         // Expire pending close confirmation after 4 seconds.
         if let Some((_, since)) = self.pending_close_tab {
-            if since.elapsed() >= Duration::from_secs(4) {
+            if since.elapsed() >= CONFIRM_WINDOW {
                 self.pending_close_tab = None;
             }
         }
@@ -1105,6 +1201,7 @@ impl TerminalApp {
                 TabSummary {
                     title,
                     exited: t.is_exited(),
+                    remote: t.server_id.is_some(),
                     has_bell: t.has_bell,
                     confirm_close: pending_close_idx == Some(i),
                 }
@@ -1187,6 +1284,43 @@ impl TerminalApp {
                     active_field: f.active_field,
                     error: f.error.as_deref(),
                 }),
+                cursor_blink_on: cursor_on,
+            })
+        } else {
+            None
+        };
+        let connected_servers = if self.servers.open { connected_server_ids(&self.tabs) } else { Vec::new() };
+        let servers_view = if self.servers.open {
+            Some(ServersViewState {
+                entries: &self.servers.manager.entries,
+                selected: self.servers.selected,
+                scroll: self.servers.scroll,
+                cmd_scroll: self.servers.cmd_scroll,
+                connected: &connected_servers,
+                form: self.servers.form.as_ref().map(|f| f.view()),
+                confirm_delete: self.servers.pending_delete.map(|(t, _)| t),
+                load_error: self.servers.manager.load_error.as_deref(),
+                cursor_blink_on: cursor_on,
+            })
+        } else {
+            None
+        };
+        let env_view = if self.env.open {
+            Some(EnvViewState {
+                entries: &self.env.manager.entries,
+                selected: self.env.selected,
+                file_scroll: self.env.file_scroll,
+                var_scroll: self.env.var_scroll,
+                rows: self.env.row_views(),
+                duplicate_keys: self.env.duplicate_keys(),
+                focused_var: self.env.focused_var,
+                file_form: self.env.file_form.as_ref().map(|f| f.view()),
+                confirm_delete_file: self.env.pending_delete_file.map(|(id, _)| id),
+                dirty: self.env.dirty,
+                file_existed: self.env.file_existed,
+                mask_values: self.env.mask_values,
+                load_error: self.env.manager.load_error.as_deref(),
+                file_io_error: self.env.file_io_error.as_deref(),
                 cursor_blink_on: cursor_on,
             })
         } else {
@@ -1284,6 +1418,7 @@ impl TerminalApp {
                 scanning: self.agents_sidebar.scanning,
                 stopping_pids: &self.agents_sidebar.stopping_pids,
                 unread_done_pids: &self.agents_sidebar.unread_done_pids,
+                pending_approvals: &self.agents_sidebar.pending_approvals,
                 resize_highlight: self.resizing_agents_sidebar || self.hovered_agents_resize,
                 context_menu: self.agents_sidebar.context_menu.as_ref(),
             })
@@ -1364,6 +1499,8 @@ impl TerminalApp {
                 usage_view.as_ref(),
                 monitor_view.as_ref(),
                 commands_view.as_ref(),
+                servers_view.as_ref(),
+                env_view.as_ref(),
                 settings_view.as_ref(),
                 docker_view.as_ref(),
                 git_view.as_ref(),
@@ -1474,10 +1611,11 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
         match event {
             UserEvent::PtyWake => {
                 self.pty_wake_pending.store(false, Ordering::Release);
-                // Auto-close tabs whose shell exited cleanly
+                // Auto-close tabs whose shell exited cleanly. SSH tabs stay open as
+                // "disconnected" so the user can read the error and press Enter to reconnect.
                 let mut i = 0;
                 while i < self.tabs.len() {
-                    if self.tabs[i].is_exited() {
+                    if self.tabs[i].is_exited() && !self.tabs[i].is_disconnected_remote() {
                         self.tabs.remove(i);
                         if self.tabs.is_empty() {
                             event_loop.exit();
@@ -1625,6 +1763,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     && !self.usage.open
                     && !self.monitor.open
                     && !self.commands.open
+                    && !self.servers.open
                     && !self.settings.open
                     && !self.docker.open
                     && !self.git.open;
@@ -1654,6 +1793,14 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
                 self.agents_sidebar.last_scan = None;
                 self.trigger_agents_scan();
+                self.request_redraw();
+            }
+            UserEvent::ApprovalRequested(req) => {
+                self.agents_sidebar.push_approval(req);
+                self.request_redraw();
+            }
+            UserEvent::ApprovalDismissed(id) => {
+                self.agents_sidebar.dismiss_approval(&id);
                 self.request_redraw();
             }
         }
@@ -1728,6 +1875,29 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             }
         }
 
+        // Revert an armed Servers delete button when its confirm window runs out.
+        if let Some((_, since)) = self.servers.pending_delete {
+            if self.servers.expire_pending_delete() {
+                self.request_redraw();
+            } else {
+                next_wake = next_wake.min(since + CONFIRM_WINDOW);
+            }
+        }
+        if let Some((_, since)) = self.env.pending_delete_file {
+            if self.env.expire_pending() {
+                self.request_redraw();
+            } else {
+                next_wake = next_wake.min(since + CONFIRM_WINDOW);
+            }
+        }
+        if let Some((_, since)) = self.env.pending_discard {
+            if self.env.expire_pending() {
+                self.request_redraw();
+            } else {
+                next_wake = next_wake.min(since + CONFIRM_WINDOW);
+            }
+        }
+
         // Live uptime tick while Commands tab is open with active commands
         if self.commands.open && self.commands.manager.active_count() > 0 {
             next_wake = next_wake.min(now + Duration::from_secs(1));
@@ -1795,7 +1965,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             }
             WindowEvent::DroppedFile(path) => {
                 if self.is_terminal_visible() {
-                    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab).filter(|t| !t.is_disconnected_remote()) {
                         let escaped = shell_escape_path(&path);
                         let mut payload = escaped;
                         payload.push(' ');
@@ -1828,6 +1998,10 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     self.handle_docker_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.git.open {
                     self.handle_git_key(&event.logical_key, event.physical_key, text, event_loop);
+                } else if self.servers.open {
+                    self.handle_servers_key(&event.logical_key, event.physical_key, text, event_loop);
+                } else if self.env.open {
+                    self.handle_env_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.commands.open {
                     self.handle_commands_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.monitor.open {
@@ -1878,6 +2052,8 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     || self.usage.open
                     || self.monitor.open
                     || self.commands.open
+                    || self.servers.open
+                    || self.env.open
                     || self.settings.open
                     || self.docker.open
                     || self.git.open;
@@ -2041,9 +2217,21 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     return;
                                 }
                             }
+                            if let Some(r) = self.hit_zones.servers_btn {
+                                if r.contains(px, py) {
+                                    self.toggle_servers_tab();
+                                    return;
+                                }
+                            }
                             if let Some(r) = self.hit_zones.git_btn {
                                 if r.contains(px, py) {
                                     self.toggle_git_tab();
+                                    return;
+                                }
+                            }
+                            if let Some(r) = self.hit_zones.env_btn {
+                                if r.contains(px, py) {
+                                    self.toggle_env_tab();
                                     return;
                                 }
                             }
@@ -2052,6 +2240,8 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     self.usage.open = false;
                                     self.monitor.open = false;
                                     self.commands.open = false;
+                                    self.servers.open = false;
+                                    self.env.open = false;
                                     self.docker.open = false;
                                     self.git.open = false;
                                     self.settings.close();
@@ -2075,6 +2265,8 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     self.usage.open = false;
                                     self.monitor.open = false;
                                     self.commands.open = false;
+                                    self.servers.open = false;
+                                    self.env.open = false;
                                     self.docker.open = false;
                                     self.git.open = false;
                                     self.settings.close();
@@ -2147,7 +2339,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             let font_fam_btns = self.hit_zones.settings_font_family_btns.clone();
                             for (fpath, r) in font_fam_btns {
                                 if r.contains(px, py) {
-                                    self.settings.selected = 5;
+                                    self.settings.selected = SettingsTabState::FONT_FAMILY_ROW;
                                     self.settings.recording_shortcut = None;
                                     self.settings.error = None;
                                     self.set_font_preset(&fpath);
@@ -2157,7 +2349,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             let theme_btns = self.hit_zones.settings_theme_btns.clone();
                             for (tname, r) in theme_btns {
                                 if r.contains(px, py) {
-                                    self.settings.selected = 6;
+                                    self.settings.selected = SettingsTabState::THEME_ROW;
                                     self.settings.recording_shortcut = None;
                                     self.settings.error = None;
                                     self.set_theme(tname);
@@ -2166,7 +2358,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             }
                             let sc_btns = self.hit_zones.settings_shortcut_btns.clone();
                             for (i, (target, row_r, change_r, reset_r)) in sc_btns.into_iter().enumerate() {
-                                let row_idx = 7 + i;
+                                let row_idx = SettingsTabState::FIRST_SHORTCUT_ROW + i;
                                 if reset_r.contains(px, py) {
                                     self.settings.selected = row_idx;
                                     self.reset_shortcut(target);
@@ -2302,6 +2494,18 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     return;
                                 }
                             }
+                            return;
+                        }
+
+                        // Clicks inside full-screen Servers view
+                        if self.servers.open {
+                            self.handle_servers_click(px, py);
+                            return;
+                        }
+
+                        // Clicks inside full-screen Env Editor view
+                        if self.env.open {
+                            self.handle_env_click(px, py);
                             return;
                         }
 
@@ -2508,6 +2712,32 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                 if r.contains(px, py) {
                                     self.agents_sidebar.filter = filter;
                                     self.agents_sidebar.scroll = 0;
+                                    self.request_redraw();
+                                    return;
+                                }
+                            }
+                            let approval_btns = self.hit_zones.agents_approval_btns.clone();
+                            for (id, decision, r) in approval_btns {
+                                if r.contains(px, py) {
+                                    let summary = self
+                                        .agents_sidebar
+                                        .pending_approvals
+                                        .iter()
+                                        .find(|a| a.id == id)
+                                        .map(|a| {
+                                            if !a.command.is_empty() {
+                                                a.command.clone()
+                                            } else {
+                                                a.tool.clone()
+                                            }
+                                        })
+                                        .unwrap_or_else(|| id.clone());
+                                    self.agents_sidebar.dismiss_approval(&id);
+                                    if let Some(ref srv) = self.approval_server {
+                                        srv.resolve(&id, decision);
+                                    }
+                                    let short: String = summary.chars().take(48).collect();
+                                    self.show_toast(format!("{}: {short}", decision.label()));
                                     self.request_redraw();
                                     return;
                                 }
@@ -2722,6 +2952,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             || self.usage.open
                             || self.monitor.open
                             || self.commands.open
+                            || self.servers.open
                             || self.settings.open
                             || self.docker.open
                             || self.git.open;
@@ -2846,6 +3077,59 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     self.request_redraw();
                     return;
                 }
+                if self.env.open {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y as isize,
+                        MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as isize,
+                    };
+                    let (px, py) = self.cursor_pos;
+                    let over_vars = self
+                        .hit_zones
+                        .env_var_area
+                        .is_some_and(|r| r.contains(px, py));
+                    let (scroll, len) = if over_vars {
+                        (&mut self.env.var_scroll, self.env.rows.len())
+                    } else {
+                        (&mut self.env.file_scroll, self.env.manager.entries.len())
+                    };
+                    let max_scroll = len.saturating_sub(1);
+                    if lines > 0 {
+                        *scroll = scroll.saturating_sub(lines as usize);
+                    } else if lines < 0 {
+                        *scroll = scroll.saturating_add((-lines) as usize).min(max_scroll);
+                    }
+                    self.request_redraw();
+                    return;
+                }
+                if self.servers.open {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y as isize,
+                        MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as isize,
+                    };
+                    let (px, py) = self.cursor_pos;
+                    let over_commands = self
+                        .hit_zones
+                        .srv_cmd_area
+                        .is_some_and(|r| r.contains(px, py));
+                    let (scroll, len) = if over_commands {
+                        let n = self
+                            .servers
+                            .selected_id()
+                            .and_then(|id| self.servers.manager.find_by_id(id))
+                            .map_or(0, |s| s.commands.len());
+                        (&mut self.servers.cmd_scroll, n)
+                    } else {
+                        (&mut self.servers.scroll, self.servers.manager.entries.len())
+                    };
+                    let max_scroll = len.saturating_sub(1);
+                    if lines > 0 {
+                        *scroll = scroll.saturating_sub(lines as usize);
+                    } else if lines < 0 {
+                        *scroll = scroll.saturating_add((-lines) as usize).min(max_scroll);
+                    }
+                    self.request_redraw();
+                    return;
+                }
                 if self.commands.open {
                     let lines = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y as isize,
@@ -2953,7 +3237,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 let lines = self.accumulate_scroll_lines(delta, 14.0, 3.0);
                 if lines != 0 {
                     // Shift+wheel bypasses app mouse tracking to scroll local scrollback.
-                    let bypass_tracking = self.modifiers.shift_key();
+                    // A disconnected SSH tab has no app to report to, so always scroll locally.
+                    let bypass_tracking = self.modifiers.shift_key()
+                        || self.tabs.get(self.active_tab).is_some_and(|t| t.is_disconnected_remote());
                     let tracking = if bypass_tracking {
                         None
                     } else {

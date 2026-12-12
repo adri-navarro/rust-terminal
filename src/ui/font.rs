@@ -15,6 +15,7 @@ pub mod icon {
     pub const MONITOR: char = '\u{E038}';
     pub const USAGE: char = '\u{E1BF}';
     pub const SETTINGS: char = '\u{E154}';
+    pub const SERVERS: char = '\u{E153}';
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -305,10 +306,14 @@ impl FontEngine {
     }
 
     pub fn measure_text(&mut self, text: &str, px_size: f32) -> i32 {
+        self.measure_text_styled(text, FontStyle::Regular, px_size)
+    }
+
+    pub fn measure_text_styled(&mut self, text: &str, style: FontStyle, px_size: f32) -> i32 {
         let mut w = 0i32;
         for ch in text.chars() {
             let ch = if ch == '\0' { ' ' } else { ch };
-            let g = self.rasterize(ch, FontStyle::Regular, px_size);
+            let g = self.rasterize(ch, style, px_size);
             w += g.metrics.advance_width.round() as i32;
         }
         w

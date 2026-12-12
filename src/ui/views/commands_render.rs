@@ -8,6 +8,7 @@ use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::chrome::tab_bar::{CommandRowHitZone, STATUS_BAR_H, TabBarHitZones, top_reserved};
 use crate::ui::font::{FontEngine, FontStyle};
 use crate::ui::renderer::{CommandFormField, CommandsViewState};
+use crate::ui::widgets::text_field::draw_text_field;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_commands_view(
@@ -189,77 +190,6 @@ pub(crate) fn render_commands_view(
         let field_y = cur_y + sc(60);
         let field_h = sc(42).max(28);
 
-        let draw_form_field = |canvas: &mut Canvas<'_>,
-                                   font: &mut FontEngine,
-                                   label: &str,
-                                   placeholder: &str,
-                                   text: &str,
-                                   cursor: usize,
-                                   rect: Rect,
-                                   focused: bool| {
-            canvas.draw_text_clipped(
-                font,
-                label,
-                FontStyle::Bold,
-                fs(17.0),
-                rect.x,
-                rect.y - 8,
-                rect.x + rect.w,
-                if focused { theme.accent } else { theme.fg_muted },
-            );
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 6, theme.bg, 255);
-            canvas.stroke_rounded_rect(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                6,
-                if focused { theme.accent } else { theme.border },
-                255,
-            );
-            let text_base = rect.y + sc(28).max(18);
-            if text.is_empty() && !focused {
-                canvas.draw_text_clipped(
-                    font,
-                    placeholder,
-                    FontStyle::Italic,
-                    fs(18.5),
-                    rect.x + 10,
-                    text_base,
-                    rect.x + rect.w - 10,
-                    theme.fg_muted,
-                );
-            } else {
-                let max_text_w = (rect.w - 24).max(1);
-                let (shown, cursor_px) = crate::ui::text_input::visible_slice_for_cursor(
-                    text,
-                    cursor,
-                    font,
-                    fs(18.5),
-                    max_text_w,
-                );
-                canvas.draw_text_clipped(
-                    font,
-                    shown,
-                    FontStyle::Regular,
-                    fs(18.5),
-                    rect.x + 10,
-                    text_base,
-                    rect.x + rect.w - 10,
-                    theme.fg,
-                );
-                if focused && cv.cursor_blink_on {
-                    canvas.fill_rect(
-                        (rect.x + 10 + cursor_px).min(rect.x + rect.w - 6),
-                        rect.y + 7,
-                        2,
-                        (field_h - 14).max(12),
-                        theme.accent,
-                    );
-                }
-            }
-        };
-
         // Name input
         let name_field_rect = Rect {
             x: inner_x,
@@ -267,15 +197,18 @@ pub(crate) fn render_commands_view(
             w: name_fw,
             h: field_h,
         };
-        draw_form_field(
+        draw_text_field(
             canvas,
             font,
+            theme,
             "Name",
             "optional",
             form.name_input,
             form.name_cursor,
             name_field_rect,
             form.active_field == CommandFormField::Name,
+            cv.cursor_blink_on,
+            s,
         );
         hit_zones.cmd_form_name_field = Some(name_field_rect);
 
@@ -287,15 +220,18 @@ pub(crate) fn render_commands_view(
             w: cmd_fw,
             h: field_h,
         };
-        draw_form_field(
+        draw_text_field(
             canvas,
             font,
+            theme,
             "Command",
             "e.g. docker-compose up -d",
             form.command_input,
             form.command_cursor,
             cmd_field_rect,
             form.active_field == CommandFormField::Command,
+            cv.cursor_blink_on,
+            s,
         );
         hit_zones.cmd_form_cmd_field = Some(cmd_field_rect);
 
@@ -307,15 +243,18 @@ pub(crate) fn render_commands_view(
             w: dir_fw,
             h: field_h,
         };
-        draw_form_field(
+        draw_text_field(
             canvas,
             font,
+            theme,
             "Working Directory",
             "e.g. ~/projects/my-app",
             form.directory_input,
             form.directory_cursor,
             dir_field_rect,
             form.active_field == CommandFormField::Directory,
+            cv.cursor_blink_on,
+            s,
         );
         hit_zones.cmd_form_dir_field = Some(dir_field_rect);
 

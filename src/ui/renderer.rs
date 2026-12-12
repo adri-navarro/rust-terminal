@@ -2,9 +2,11 @@
 
 use crate::commands::ManagedCommand;
 use crate::config::{Config, Theme};
+use crate::env_editor::EnvFileEntry;
 use crate::git::{GitFilter, GitSnapshot, GitSort};
 use crate::history::FuzzyMatch;
 use crate::monitor::{ProcessSort, SystemSnapshot};
+use crate::servers::Server;
 use crate::terminal::grid::{SearchMatch, TerminalGrid};
 use crate::ui::chrome::agents_sidebar::{
     AgentsSidebarView, render_agent_context_menu, render_agents_sidebar, sidebar_reserved,
@@ -14,9 +16,11 @@ use crate::ui::chrome::tab_bar::{render_tab_bar, render_util_tooltip};
 use crate::ui::docker_view::{DockerViewState, render_docker_view};
 use crate::ui::font::{FontEngine, FontPreset};
 use crate::ui::views::commands_render::render_commands_view;
+use crate::ui::views::env_render::render_env_view;
 use crate::ui::views::git_render::render_git_view;
 use crate::ui::views::history_render::render_history_palette;
 use crate::ui::views::monitor_render::render_monitor_view;
+use crate::ui::views::servers_render::render_servers_view;
 use crate::ui::views::settings_render::render_settings_view;
 use crate::ui::views::terminal_render::{
     render_completion_popup, render_search_bar, render_terminal_grid,
@@ -28,7 +32,8 @@ use crate::usage::{TimeRange, UsageReport};
 pub use crate::ui::canvas::{Canvas, Rect};
 pub use crate::ui::chrome::agents_sidebar::{AGENT_SIDEBAR_W, AgentsSidebarView as AgentsSidebarViewModel};
 pub use crate::ui::chrome::tab_bar::{
-    CommandRowHitZone, DockerContainerRowHitZone, DockerRowHitZone, STATUS_BAR_H, TAB_BAR_H,
+    CommandRowHitZone, DockerContainerRowHitZone, DockerRowHitZone, EnvFileRowHitZone,
+    EnvVarRowHitZone, STATUS_BAR_H, ServerCommandRowHitZone, ServerRowHitZone, TAB_BAR_H,
     TabBarHitZones, UtilButton, badge_label, tab_bar_left_inset, top_reserved,
 };
 #[cfg(target_os = "macos")]
@@ -41,6 +46,8 @@ pub enum SettingsFontTarget {
     Docker,
     Monitor,
     Usage,
+    Servers,
+    Env,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +57,8 @@ pub enum SettingsShortcutTarget {
     Monitor,
     Usage,
     History,
+    Servers,
+    Env,
 }
 
 pub struct SettingsViewState<'a> {
@@ -85,6 +94,86 @@ pub struct CommandsViewState<'a> {
     pub scroll: usize,
     pub log_scroll: usize,
     pub form: Option<CommandFormView<'a>>,
+    pub cursor_blink_on: bool,
+}
+
+/// What a pending in-app delete confirmation (press again within 4s) refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerDeleteTarget {
+    Server(u64),
+    Command(u64),
+}
+
+pub struct ServerFormFieldView<'a> {
+    pub label: &'static str,
+    pub placeholder: &'static str,
+    pub text: &'a str,
+    pub cursor: usize,
+    /// Visual row inside the form card; fields with the same row share its width by `weight`.
+    pub row: usize,
+    pub weight: i32,
+}
+
+pub struct ServerFormView<'a> {
+    pub title: &'static str,
+    pub submit_label: &'static str,
+    pub fields: Vec<ServerFormFieldView<'a>>,
+    pub active: usize,
+    pub error: Option<&'a str>,
+}
+
+pub struct ServersViewState<'a> {
+    pub entries: &'a [Server],
+    pub selected: usize,
+    pub scroll: usize,
+    pub cmd_scroll: usize,
+    /// Ids of servers that have a live (non-exited) session tab.
+    pub connected: &'a [u64],
+    pub form: Option<ServerFormView<'a>>,
+    pub confirm_delete: Option<ServerDeleteTarget>,
+    /// Why `servers.toml` could not be loaded, if it could not.
+    pub load_error: Option<&'a str>,
+    pub cursor_blink_on: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvVarField {
+    Key,
+    Value,
+}
+
+pub struct EnvFileFormView<'a> {
+    pub is_edit: bool,
+    pub name_text: &'a str,
+    pub name_cursor: usize,
+    pub path_text: &'a str,
+    pub path_cursor: usize,
+    pub active: usize,
+    pub error: Option<&'a str>,
+}
+
+pub struct EnvVarRowView<'a> {
+    pub key: &'a str,
+    pub key_cursor: usize,
+    pub value: &'a str,
+    pub value_cursor: usize,
+}
+
+pub struct EnvViewState<'a> {
+    pub entries: &'a [EnvFileEntry],
+    pub selected: usize,
+    pub file_scroll: usize,
+    pub var_scroll: usize,
+    pub rows: Vec<EnvVarRowView<'a>>,
+    pub duplicate_keys: std::collections::HashSet<String>,
+    pub focused_var: Option<(usize, EnvVarField)>,
+    pub file_form: Option<EnvFileFormView<'a>>,
+    pub confirm_delete_file: Option<u64>,
+    pub dirty: bool,
+    pub file_existed: bool,
+    pub mask_values: bool,
+    pub load_error: Option<&'a str>,
+    pub file_io_error: Option<&'a str>,
     pub cursor_blink_on: bool,
 }
 
@@ -139,9 +228,18 @@ pub struct HoveredLinkView {
     pub is_command: bool,
 }
 
+impl TabSummary {
+    /// An SSH session tab whose ssh process has ended.
+    pub fn disconnected(&self) -> bool {
+        self.remote && self.exited
+    }
+}
+
 pub struct TabSummary {
     pub title: String,
     pub exited: bool,
+    /// SSH session tab (opened from the Servers tab).
+    pub remote: bool,
     pub has_bell: bool,
     pub confirm_close: bool,
 }
@@ -199,6 +297,8 @@ pub fn render_frame(
     usage_view: Option<&UsageViewState<'_>>,
     monitor_view: Option<&MonitorViewState<'_>>,
     commands_view: Option<&CommandsViewState<'_>>,
+    servers_view: Option<&ServersViewState<'_>>,
+    env_view: Option<&EnvViewState<'_>>,
     settings_view: Option<&SettingsViewState<'_>>,
     docker_view: Option<&DockerViewState<'_>>,
     git_view: Option<&GitViewState<'_>>,
@@ -224,6 +324,8 @@ pub fn render_frame(
             usage_view.is_some(),
             monitor_view.is_some(),
             commands_view.is_some(),
+            servers_view.is_some(),
+            env_view.is_some(),
             settings_view.is_some(),
             docker_view.is_some(),
             git_view.is_some(),
@@ -250,6 +352,10 @@ pub fn render_frame(
         render_git_view(&mut canvas, width, height, cfg, theme, font, gv, &mut hit_zones);
     } else if let Some(cv) = commands_view {
         render_commands_view(&mut canvas, width, height, cfg, theme, font, cv, &mut hit_zones);
+    } else if let Some(sv) = servers_view {
+        render_servers_view(&mut canvas, width, height, cfg, theme, font, sv, &mut hit_zones);
+    } else if let Some(ev) = env_view {
+        render_env_view(&mut canvas, width, height, cfg, theme, font, ev, &mut hit_zones);
     } else if let Some(mv) = monitor_view {
         render_monitor_view(&mut canvas, width, height, cfg, theme, font, mv, &mut hit_zones);
     } else if let Some(uv) = usage_view {

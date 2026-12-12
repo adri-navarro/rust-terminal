@@ -1,6 +1,6 @@
 //! Top tab bar, utility buttons, macOS title-bar chrome, and hit zones.
 
-use crate::agents::AgentFilter;
+use crate::agents::{AgentFilter, ApprovalDecision};
 use crate::config::{Config, Theme};
 use crate::git::{GitFilter, GitSort};
 use crate::monitor::ProcessSort;
@@ -54,7 +54,9 @@ pub fn top_reserved(cfg: &Config) -> usize {
 pub enum UtilButton {
     AgentsSidebar,
     Git,
+    Env,
     Commands,
+    Servers,
     Docker,
     Monitor,
     Usage,
@@ -66,7 +68,9 @@ impl UtilButton {
         match self {
             UtilButton::AgentsSidebar => None,
             UtilButton::Git => None,
+            UtilButton::Env => None,
             UtilButton::Commands => Some(icon::COMMANDS),
+            UtilButton::Servers => Some(icon::SERVERS),
             UtilButton::Docker => Some(icon::DOCKER),
             UtilButton::Monitor => Some(icon::MONITOR),
             UtilButton::Usage => Some(icon::USAGE),
@@ -78,7 +82,9 @@ impl UtilButton {
         match self {
             UtilButton::AgentsSidebar => "Agents Sidebar",
             UtilButton::Git => "Git Projects",
+            UtilButton::Env => "Env Editor",
             UtilButton::Commands => "Commands",
+            UtilButton::Servers => "Servers",
             UtilButton::Docker => "Docker",
             UtilButton::Monitor => "Monitor",
             UtilButton::Usage => "Usage",
@@ -89,6 +95,38 @@ impl UtilButton {
 
 const UTIL_BTN_W: i32 = 36;
 const UTIL_ICON_PX: f32 = 18.0;
+const TAB_ICON_PX: f32 = 14.0;
+const DISCONNECTED_SUFFIX: &str = " (disconnected)";
+
+/// Tab label text: the title, plus " (disconnected)" for an exited remote tab.
+pub fn tab_label(title: &str, disconnected: bool) -> String {
+    if disconnected { format!("{title}{DISCONNECTED_SUFFIX}") } else { title.to_string() }
+}
+
+/// Like `tab_label`, but when it would not fit in `avail` px the title is shortened with an
+/// ellipsis so the " (disconnected)" suffix stays visible.
+fn fit_tab_label(
+    font: &mut FontEngine,
+    title: &str,
+    disconnected: bool,
+    style: FontStyle,
+    size: f32,
+    avail: i32,
+) -> String {
+    if !disconnected || font.measure_text_styled(&tab_label(title, true), style, size) <= avail {
+        return tab_label(title, disconnected);
+    }
+    let mut chars: Vec<char> = title.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let short: String = chars.iter().collect::<String>() + "…";
+        let label = tab_label(&short, true);
+        if font.measure_text_styled(&label, style, size) <= avail {
+            return label;
+        }
+    }
+    tab_label("", true).trim_start().to_string()
+}
 
 /// Text of the count badge on a utility button: the number, or "9+" above nine.
 pub fn badge_label(n: usize) -> String {
@@ -138,6 +176,37 @@ pub struct TabBarHitZones {
     pub cmd_form_secondary_btn: Option<Rect>,
     pub cmd_form_cancel_btn: Option<Rect>,
     pub cmd_log_area: Option<Rect>,
+    pub servers_btn: Option<Rect>,
+    pub srv_add_btn: Option<Rect>,
+    pub srv_rows: Vec<ServerRowHitZone>,
+    pub srv_list_area: Option<Rect>,
+    pub srv_page_rows: usize,
+    pub srv_connect_btn: Option<Rect>,
+    pub srv_edit_btn: Option<Rect>,
+    pub srv_delete_btn: Option<Rect>,
+    pub srv_cmd_add_btn: Option<Rect>,
+    pub srv_cmd_rows: Vec<ServerCommandRowHitZone>,
+    pub srv_cmd_area: Option<Rect>,
+    pub srv_cmd_page_rows: usize,
+    /// (field index, rect) of the inline server / command form inputs.
+    pub srv_form_fields: Vec<(usize, Rect)>,
+    pub srv_form_submit_btn: Option<Rect>,
+    pub srv_form_cancel_btn: Option<Rect>,
+    pub env_btn: Option<Rect>,
+    pub env_add_file_btn: Option<Rect>,
+    pub env_file_rows: Vec<EnvFileRowHitZone>,
+    pub env_file_list_area: Option<Rect>,
+    pub env_file_page_rows: usize,
+    pub env_file_form_fields: Vec<(usize, Rect)>,
+    pub env_file_form_submit_btn: Option<Rect>,
+    pub env_file_form_cancel_btn: Option<Rect>,
+    pub env_add_var_btn: Option<Rect>,
+    pub env_save_btn: Option<Rect>,
+    pub env_reload_btn: Option<Rect>,
+    pub env_mask_btn: Option<Rect>,
+    pub env_var_rows: Vec<EnvVarRowHitZone>,
+    pub env_var_area: Option<Rect>,
+    pub env_var_page_rows: usize,
     pub settings_btn: Option<Rect>,
     pub settings_reset_all_btn: Option<Rect>,
     pub settings_font_btns: Vec<(SettingsFontTarget, Rect, Rect, Rect)>, // (target, row, minus, plus)
@@ -193,6 +262,7 @@ pub struct TabBarHitZones {
     pub agents_sidebar_resize_handle: Option<Rect>,
     pub agents_sidebar_close_btn: Option<Rect>,
     pub agents_filter_btns: Vec<(AgentFilter, Rect)>,
+    pub agents_approval_btns: Vec<(String, ApprovalDecision, Rect)>,
     pub agents_rows: Vec<(usize, Rect)>,
     pub agents_context_menu_rect: Option<Rect>,
     pub agents_context_menu_items: Vec<(AgentContextAction, bool, Rect)>,
@@ -206,6 +276,40 @@ pub struct CommandRowHitZone {
     pub row_rect: Rect,
     pub toggle_btn: Rect,
     pub edit_btn: Rect,
+    pub delete_btn: Rect,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ServerRowHitZone {
+    pub index: usize,
+    pub id: u64,
+    pub row_rect: Rect,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ServerCommandRowHitZone {
+    pub id: u64,
+    pub row_rect: Rect,
+    pub run_btn: Rect,
+    pub edit_btn: Rect,
+    pub delete_btn: Rect,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EnvFileRowHitZone {
+    pub index: usize,
+    pub id: u64,
+    pub row_rect: Rect,
+    pub edit_btn: Rect,
+    pub delete_btn: Rect,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EnvVarRowHitZone {
+    pub index: usize,
+    pub row_rect: Rect,
+    pub key_rect: Rect,
+    pub value_rect: Rect,
     pub delete_btn: Rect,
 }
 
@@ -253,6 +357,36 @@ impl TabBarHitZones {
             cmd_form_secondary_btn: None,
             cmd_form_cancel_btn: None,
             cmd_log_area: None,
+            servers_btn: None,
+            srv_add_btn: None,
+            srv_rows: Vec::new(),
+            srv_list_area: None,
+            srv_page_rows: 6,
+            srv_connect_btn: None,
+            srv_edit_btn: None,
+            srv_delete_btn: None,
+            srv_cmd_add_btn: None,
+            srv_cmd_rows: Vec::new(),
+            srv_cmd_area: None,
+            srv_cmd_page_rows: 6,
+            srv_form_fields: Vec::new(),
+            srv_form_submit_btn: None,
+            srv_form_cancel_btn: None,
+            env_btn: None,
+            env_add_file_btn: None,
+            env_file_rows: Vec::new(),
+            env_file_list_area: None,
+            env_file_page_rows: 8,
+            env_file_form_fields: Vec::new(),
+            env_file_form_submit_btn: None,
+            env_file_form_cancel_btn: None,
+            env_add_var_btn: None,
+            env_save_btn: None,
+            env_reload_btn: None,
+            env_mask_btn: None,
+            env_var_rows: Vec::new(),
+            env_var_area: None,
+            env_var_page_rows: 10,
             settings_btn: None,
             settings_reset_all_btn: None,
             settings_font_btns: Vec::new(),
@@ -307,6 +441,7 @@ impl TabBarHitZones {
             agents_sidebar_resize_handle: None,
             agents_sidebar_close_btn: None,
             agents_filter_btns: Vec::new(),
+            agents_approval_btns: Vec::new(),
             agents_rows: Vec::new(),
             agents_context_menu_rect: None,
             agents_context_menu_items: Vec::new(),
@@ -329,7 +464,9 @@ pub(crate) fn render_util_tooltip(
             format!("{}+B", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }),
         ),
         UtilButton::Git => (zones.git_btn, cfg.git_shortcut().display()),
+        UtilButton::Env => (zones.env_btn, cfg.env_shortcut().display()),
         UtilButton::Commands => (zones.commands_btn, cfg.commands_shortcut().display()),
+        UtilButton::Servers => (zones.servers_btn, cfg.servers_shortcut().display()),
         UtilButton::Docker => (zones.docker_btn, cfg.docker_shortcut().display()),
         UtilButton::Monitor => (zones.monitor_btn, cfg.monitor_shortcut().display()),
         UtilButton::Usage => (zones.usage_btn, cfg.usage_shortcut().display()),
@@ -370,6 +507,8 @@ pub(crate) fn render_tab_bar(
     usage_active: bool,
     monitor_active: bool,
     commands_active: bool,
+    servers_active: bool,
+    env_active: bool,
     settings_active: bool,
     docker_active: bool,
     git_active: bool,
@@ -391,7 +530,7 @@ pub(crate) fn render_tab_bar(
     let baseline = 28 + dy;
 
     // Icon-only utility buttons, laid out right to left from the top-right corner:
-    // Settings, Usage, Monitor, Docker, Commands.
+    // Settings, Usage, Monitor, Docker, Servers, Commands, Git.
     let right_margin = 10;
     let mut next_right = (width as i32) - right_margin;
     let mut cmd_x = next_right;
@@ -408,6 +547,14 @@ pub(crate) fn render_tab_bar(
             docker_running.unwrap_or(0),
         ),
         (
+            UtilButton::Servers,
+            servers_active,
+            theme.accent,
+            theme.surface_alt,
+            theme.fg_muted,
+            0,
+        ),
+        (
             UtilButton::Commands,
             commands_active,
             theme.success,
@@ -422,6 +569,14 @@ pub(crate) fn render_tab_bar(
             theme.surface_alt,
             if git_dirty_count > 0 { theme.warning } else { theme.fg_muted },
             git_dirty_count,
+        ),
+        (
+            UtilButton::Env,
+            env_active,
+            theme.warning,
+            theme.surface_alt,
+            theme.fg_muted,
+            0,
         ),
     ];
     for (which, active, accent, fill, tint, count) in buttons {
@@ -449,6 +604,8 @@ pub(crate) fn render_tab_bar(
                 rect.y + rect.h / 2,
                 icon_color,
             );
+        } else if which == UtilButton::Env {
+            canvas.draw_env_icon(rect.x + rect.w / 2, rect.y + rect.h / 2, icon_color);
         } else {
             canvas.draw_git_branch_icon(rect.x + rect.w / 2, rect.y + rect.h / 2, icon_color);
         }
@@ -462,7 +619,9 @@ pub(crate) fn render_tab_bar(
             UtilButton::Monitor => zones.monitor_btn = Some(rect),
             UtilButton::Docker => zones.docker_btn = Some(rect),
             UtilButton::Commands => zones.commands_btn = Some(rect),
+            UtilButton::Servers => zones.servers_btn = Some(rect),
             UtilButton::Git => zones.git_btn = Some(rect),
+            UtilButton::Env => zones.env_btn = Some(rect),
         }
         cmd_x = x;
         next_right = x - 6;
@@ -610,21 +769,16 @@ pub(crate) fn render_tab_bar(
             } else {
                 theme.fg_muted
             };
-            let label = if tab.title.is_empty() {
-                "itsadri"
-            } else {
-                &tab.title
-            };
-            canvas.draw_text_clipped(
-                font,
-                label,
-                if is_active { FontStyle::Bold } else { FontStyle::Regular },
-                ui_size,
-                title_x,
-                baseline,
-                close_rect.x - 4,
-                title_color,
-            );
+            if tab.remote {
+                let icon_color = if tab.disconnected() { theme.danger } else { title_color };
+                canvas.draw_icon(font, icon::SERVERS, TAB_ICON_PX, title_x + 7, rect.y + rect.h / 2, icon_color);
+                title_x += 20;
+            }
+            let base = if tab.title.is_empty() { "itsadri" } else { &tab.title };
+            let style = if is_active { FontStyle::Bold } else { FontStyle::Regular };
+            let max_x = close_rect.x - 4;
+            let label = fit_tab_label(font, base, tab.disconnected(), style, ui_size, max_x - title_x);
+            canvas.draw_text_clipped(font, &label, style, ui_size, title_x, baseline, max_x, title_color);
         }
 
         // Subtle close button (×), highlighted in danger color when awaiting close confirmation
@@ -680,4 +834,35 @@ pub(crate) fn render_tab_bar(
     }
 
     zones
+}
+
+#[cfg(test)]
+mod tab_label_tests {
+    use super::{fit_tab_label, tab_label};
+    use crate::ui::font::{FontEngine, FontStyle};
+
+    #[test]
+    fn long_disconnected_title_is_ellipsized_but_keeps_suffix() {
+        let Ok(mut font) = FontEngine::new(None, 16.0, 1.25) else {
+            return;
+        };
+        let title = "a-very-long-server-name-that-cannot-possibly-fit";
+        let full = font.measure_text_styled(&tab_label(title, true), FontStyle::Bold, 15.0);
+        let avail = full / 2;
+        let label = fit_tab_label(&mut font, title, true, FontStyle::Bold, 15.0, avail);
+        assert!(label.ends_with("… (disconnected)"), "{label}");
+        assert!(font.measure_text_styled(&label, FontStyle::Bold, 15.0) <= avail);
+        let roomy = fit_tab_label(&mut font, "prod", true, FontStyle::Bold, 15.0, 10_000);
+        assert_eq!(roomy, "prod (disconnected)");
+    }
+
+    #[test]
+    fn disconnected_appends_suffix() {
+        assert_eq!(tab_label("prod", true), "prod (disconnected)");
+    }
+
+    #[test]
+    fn connected_is_plain_title() {
+        assert_eq!(tab_label("prod", false), "prod");
+    }
 }
