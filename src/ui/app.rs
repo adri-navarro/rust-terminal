@@ -9,6 +9,8 @@ use crate::config::{Config, Theme};
 use crate::docker::{CONTAINER_JOB_ID, ComposeAction, DockerEvent, RunningContainer, find_compose_file, reselect};
 use crate::git::{GitActionResult, GitSnapshot, GithubRepoInfo};
 use crate::history::HistoryStore;
+use crate::markdown::is_markdown_path;
+use crate::servers::ServerInspection;
 use crate::terminal::TerminalTab;
 use crate::terminal::grid::ClickTarget;
 use crate::ui::chrome::agents_sidebar::{
@@ -19,18 +21,18 @@ use crate::ui::docker_view::{DockerFocus, DockerFormView, DockerViewState};
 use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
 use crate::ui::key_encoding::{encode_mouse_wheel, matches_configured_shortcut};
 use crate::ui::renderer::{
-    CommandFormField, CommandFormView, CommandsViewState, EnvViewState, GitDirsFormView,
-    GitViewState, HistoryPaletteView, HoveredLinkView, MonitorViewState, STATUS_BAR_H,
+    CommandFormField, CommandFormView, CommandsViewState, GitDirsFormView, GitViewState,
+    HistoryPaletteView, HoveredLinkView, MarkdownViewState, MonitorViewState, STATUS_BAR_H,
     SearchBarView, ServersViewState, SettingsViewState, TabBarHitZones, TabSummary, UsageViewState,
     UtilButton, render_frame, top_reserved, viewport_bounds,
 };
 use crate::ui::text_input::TextInput;
 use crate::ui::views::commands_ctrl::{CommandFormMode, CommandsTabState};
 use crate::ui::views::docker_ctrl::{DockerFormMode, DockerTabState};
-use crate::ui::views::env_ctrl::EnvTabState;
 use crate::ui::views::servers_ctrl::{ServersTabState, connected_server_ids};
 use crate::ui::views::git_ctrl::GitTabState;
 use crate::ui::views::history_ctrl::HistoryPaletteState;
+use crate::ui::views::markdown_ctrl::{MarkdownViewerState, shorten_md_path};
 use crate::ui::views::monitor_ctrl::MonitorTabState;
 use crate::ui::views::search_ctrl::SearchState;
 use crate::ui::views::settings_ctrl::{SettingsTabState, settings_max_scroll};
@@ -80,6 +82,20 @@ pub enum UserEvent {
     },
     ApprovalRequested(PendingApproval),
     ApprovalDismissed(String),
+    ServerInspected {
+        server_id: u64,
+        result: Result<ServerInspection, String>,
+    },
+    ServerEnvLoaded {
+        server_id: u64,
+        path: String,
+        result: Result<String, String>,
+    },
+    ServerEnvSaved {
+        server_id: u64,
+        path: String,
+        result: Result<(), String>,
+    },
 }
 
 
@@ -126,10 +142,10 @@ pub(crate) struct TerminalApp {
     pub(crate) monitor: MonitorTabState,
     pub(crate) commands: CommandsTabState,
     pub(crate) servers: ServersTabState,
-    pub(crate) env: EnvTabState,
     pub(crate) settings: SettingsTabState,
     pub(crate) docker: DockerTabState,
     pub(crate) git: GitTabState,
+    pub(crate) markdown: MarkdownViewerState,
     pub(crate) agents_sidebar: AgentsSidebarState,
     pub(crate) approval_server: Option<ApprovalServer>,
     pub(crate) resizing_agents_sidebar: bool,
@@ -219,10 +235,10 @@ impl TerminalApp {
             monitor: MonitorTabState::new(),
             commands: CommandsTabState::new(),
             servers: ServersTabState::new(),
-            env: EnvTabState::new(),
             settings: SettingsTabState::new(),
             docker: DockerTabState::new(),
             git: GitTabState::new(),
+            markdown: MarkdownViewerState::new(),
             agents_sidebar: AgentsSidebarState::new(),
             approval_server,
             resizing_agents_sidebar: false,
@@ -387,10 +403,10 @@ impl TerminalApp {
             && !self.monitor.open
             && !self.commands.open
             && !self.servers.open
-            && !self.env.open
             && !self.settings.open
             && !self.docker.open
             && !self.git.open
+            && !self.markdown.open
     }
 
     pub(crate) fn terminal_cursor_focused(&self) -> bool {
@@ -405,6 +421,9 @@ impl TerminalApp {
     pub(crate) fn is_target_armed(&self, target: &ClickTarget) -> bool {
         match target {
             ClickTarget::Directory(_) => self.cmd_or_ctrl() || self.modifiers.alt_key(),
+            ClickTarget::File(p) if is_markdown_path(p) => {
+                self.cmd_or_ctrl() || self.modifiers.alt_key()
+            }
             ClickTarget::Url(_) | ClickTarget::File(_) => self.cmd_or_ctrl(),
             ClickTarget::Command(_) => true,
         }
@@ -563,6 +582,11 @@ fn hover_action_hint(
     const OPEN_HINT: &str = "Ctrl+click to open";
 
     #[cfg(target_os = "macos")]
+    const MD_HINT: &str = "⌘+click to view  ·  ⌥+click to open";
+    #[cfg(not(target_os = "macos"))]
+    const MD_HINT: &str = "Ctrl+click to view  ·  Alt+click to open";
+
+    #[cfg(target_os = "macos")]
     const CMD_HINT: &str = "Click to copy  ·  ⌘+click to open in new tab";
     #[cfg(not(target_os = "macos"))]
     const CMD_HINT: &str = "Click to copy  ·  Ctrl+click to open in new tab";
@@ -579,6 +603,7 @@ fn hover_action_hint(
         Some(ClickTarget::Directory(_)) => {
             Some(if is_alt_screen { DIR_ALT_HINT } else { DIR_HINT })
         }
+        Some(ClickTarget::File(p)) if is_markdown_path(p) => Some(MD_HINT),
         Some(ClickTarget::Url(_) | ClickTarget::File(_)) => Some(OPEN_HINT),
         Some(ClickTarget::Command(_)) => Some(CMD_HINT),
         None => None,
@@ -703,7 +728,6 @@ impl TerminalApp {
             (UtilButton::Commands, z.commands_btn),
             (UtilButton::Servers, z.servers_btn),
             (UtilButton::Git, z.git_btn),
-            (UtilButton::Env, z.env_btn),
         ]
         .into_iter()
         .find(|(_, r)| r.is_some_and(|r| r.contains(px, py)))
@@ -771,10 +795,10 @@ impl TerminalApp {
             self.monitor.open = false;
             self.commands.open = false;
             self.servers.open = false;
-            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
+            self.markdown.open = false;
             let stale = self
                 .usage
                 .last_scan
@@ -794,10 +818,10 @@ impl TerminalApp {
             self.usage.open = false;
             self.commands.open = false;
             self.servers.open = false;
-            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
+            self.markdown.open = false;
             self.monitor.refresh();
         }
         self.request_redraw();
@@ -813,7 +837,7 @@ impl TerminalApp {
             self.docker.open = false;
             self.git.open = false;
             self.servers.open = false;
-            self.env.open = false;
+            self.markdown.open = false;
             self.commands.clamp_selection();
         }
         self.request_redraw();
@@ -829,12 +853,13 @@ impl TerminalApp {
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
-            self.env.open = false;
+            self.markdown.open = false;
             self.servers.pending_delete = None;
             self.servers.clamp_selection();
             if let Some(err) = self.servers.manager.load_error.clone() {
                 self.show_toast(format!("Could not read servers.toml: {err}"));
             }
+            self.maybe_auto_inspect_selected_server();
         }
         self.request_redraw();
     }
@@ -849,9 +874,9 @@ impl TerminalApp {
             self.monitor.open = false;
             self.commands.open = false;
             self.servers.open = false;
-            self.env.open = false;
             self.docker.open = false;
             self.git.open = false;
+            self.markdown.open = false;
         }
         self.request_redraw();
     }
@@ -864,9 +889,9 @@ impl TerminalApp {
             self.monitor.open = false;
             self.commands.open = false;
             self.servers.open = false;
-            self.env.open = false;
             self.settings.close();
             self.git.open = false;
+            self.markdown.open = false;
             self.trigger_container_scan();
         }
         self.request_redraw();
@@ -880,9 +905,9 @@ impl TerminalApp {
             self.monitor.open = false;
             self.commands.open = false;
             self.servers.open = false;
-            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
+            self.markdown.open = false;
             let stale = self
                 .git
                 .last_scan
@@ -905,10 +930,10 @@ impl TerminalApp {
             self.monitor.open = false;
             self.commands.open = false;
             self.servers.open = false;
-            self.env.open = false;
             self.settings.close();
             self.docker.open = false;
             self.git.open = false;
+            self.markdown.open = false;
             if !self.agents_sidebar.scanning {
                 self.trigger_agents_scan();
             }
@@ -1054,10 +1079,6 @@ impl TerminalApp {
             self.toggle_servers_tab();
             return true;
         }
-        if matches_configured_shortcut(self.cfg.env_shortcut(), key, physical_key, ctrl, shift, alt) {
-            self.toggle_env_tab();
-            return true;
-        }
         if matches_configured_shortcut(self.cfg.monitor_shortcut(), key, physical_key, ctrl, shift, alt) {
             self.toggle_monitor_tab();
             return true;
@@ -1157,10 +1178,10 @@ impl TerminalApp {
             && !self.monitor.open
             && !self.commands.open
             && !self.servers.open
-            && !self.env.open
             && !self.settings.open
             && !self.docker.open
-            && !self.git.open;
+            && !self.git.open
+            && !self.markdown.open;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if let Ok(mut g) = t.grid.lock() {
                 if g.bell_rung {
@@ -1177,7 +1198,6 @@ impl TerminalApp {
 
         // Expire an armed Servers delete confirmation (same 4s window as tab close).
         self.servers.expire_pending_delete();
-        self.env.expire_pending();
 
         // Expire pending close confirmation after 4 seconds.
         if let Some((_, since)) = self.pending_close_tab {
@@ -1291,36 +1311,25 @@ impl TerminalApp {
         };
         let connected_servers = if self.servers.open { connected_server_ids(&self.tabs) } else { Vec::new() };
         let servers_view = if self.servers.open {
+            let insp_cache = self
+                .servers
+                .selected_id()
+                .and_then(|id| self.servers.inspections.get(&id));
             Some(ServersViewState {
                 entries: &self.servers.manager.entries,
                 selected: self.servers.selected,
                 scroll: self.servers.scroll,
                 cmd_scroll: self.servers.cmd_scroll,
+                stack_scroll: self.servers.stack_scroll,
+                subtab: self.servers.subtab,
                 connected: &connected_servers,
                 form: self.servers.form.as_ref().map(|f| f.view()),
                 confirm_delete: self.servers.pending_delete.map(|(t, _)| t),
                 load_error: self.servers.manager.load_error.as_deref(),
-                cursor_blink_on: cursor_on,
-            })
-        } else {
-            None
-        };
-        let env_view = if self.env.open {
-            Some(EnvViewState {
-                entries: &self.env.manager.entries,
-                selected: self.env.selected,
-                file_scroll: self.env.file_scroll,
-                var_scroll: self.env.var_scroll,
-                rows: self.env.row_views(),
-                duplicate_keys: self.env.duplicate_keys(),
-                focused_var: self.env.focused_var,
-                file_form: self.env.file_form.as_ref().map(|f| f.view()),
-                confirm_delete_file: self.env.pending_delete_file.map(|(id, _)| id),
-                dirty: self.env.dirty,
-                file_existed: self.env.file_existed,
-                mask_values: self.env.mask_values,
-                load_error: self.env.manager.load_error.as_deref(),
-                file_io_error: self.env.file_io_error.as_deref(),
+                inspection: insp_cache.and_then(|c| c.inspection.as_ref()),
+                inspecting: insp_cache.is_some_and(|c| c.inspecting),
+                inspect_error: insp_cache.and_then(|c| c.error.as_deref()),
+                remote_env: self.servers.remote_env.as_ref().map(|e| e.view()),
                 cursor_blink_on: cursor_on,
             })
         } else {
@@ -1400,6 +1409,39 @@ impl TerminalApp {
                     dir_exists: git_dir_exists,
                     error: f.error.as_deref(),
                 }),
+            })
+        } else {
+            None
+        };
+        let md_path_display = if self.markdown.open {
+            self.markdown
+                .active_doc()
+                .map(|d| shorten_md_path(&d.path))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let markdown_view = if self.markdown.open {
+            self.markdown.active_doc().map(|doc| MarkdownViewState {
+                title: &doc.title,
+                path_display: &md_path_display,
+                docs: self
+                    .markdown
+                    .docs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| (d.title.as_str(), i == self.markdown.active))
+                    .collect(),
+                doc: &doc.doc,
+                error: doc.error.as_deref(),
+                scroll: doc.scroll,
+                can_go_back: !doc.history.is_empty(),
+                search_open: self.markdown.search_open,
+                search_input: self.markdown.search_input.as_str(),
+                search_cursor: self.markdown.search_input.cursor(),
+                search_current: self.markdown.search_current,
+                hovered_link: self.markdown.hovered_link.as_deref(),
+                cursor_blink_on: cursor_on,
             })
         } else {
             None
@@ -1500,10 +1542,10 @@ impl TerminalApp {
                 monitor_view.as_ref(),
                 commands_view.as_ref(),
                 servers_view.as_ref(),
-                env_view.as_ref(),
                 settings_view.as_ref(),
                 docker_view.as_ref(),
                 git_view.as_ref(),
+                markdown_view.as_ref(),
                 active_commands_count,
                 docker_running,
                 git_dirty_count,
@@ -1803,6 +1845,15 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 self.agents_sidebar.dismiss_approval(&id);
                 self.request_redraw();
             }
+            UserEvent::ServerInspected { server_id, result } => {
+                self.on_server_inspected(server_id, result);
+            }
+            UserEvent::ServerEnvLoaded { server_id, path, result } => {
+                self.on_server_env_loaded(server_id, path, result);
+            }
+            UserEvent::ServerEnvSaved { server_id, path, result } => {
+                self.on_server_env_saved(server_id, path, result);
+            }
         }
     }
 
@@ -1831,6 +1882,11 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
         }
 
         // Live auto-refresh every 5 seconds while Usage tab is open
+        if self.markdown.open {
+            self.poll_markdown_auto_reload();
+            next_wake = next_wake.min(self.markdown.last_poll + crate::ui::views::markdown_ctrl::MD_POLL_INTERVAL);
+        }
+
         if self.usage.open && !self.usage.scanning {
             let interval = Duration::from_secs(5);
             match self.usage.last_scan {
@@ -1883,15 +1939,8 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 next_wake = next_wake.min(since + CONFIRM_WINDOW);
             }
         }
-        if let Some((_, since)) = self.env.pending_delete_file {
-            if self.env.expire_pending() {
-                self.request_redraw();
-            } else {
-                next_wake = next_wake.min(since + CONFIRM_WINDOW);
-            }
-        }
-        if let Some((_, since)) = self.env.pending_discard {
-            if self.env.expire_pending() {
+        if let Some((_, since)) = self.servers.remote_env.as_ref().and_then(|e| e.pending_discard) {
+            if self.servers.expire_pending_delete() {
                 self.request_redraw();
             } else {
                 next_wake = next_wake.min(since + CONFIRM_WINDOW);
@@ -1964,7 +2013,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                if self.is_terminal_visible() {
+                if self.markdown.open && is_markdown_path(&path) {
+                    self.open_markdown_file(path);
+                } else if self.is_terminal_visible() {
                     if let Some(tab) = self.tabs.get_mut(self.active_tab).filter(|t| !t.is_disconnected_remote()) {
                         let escaped = shell_escape_path(&path);
                         let mut payload = escaped;
@@ -2000,14 +2051,14 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     self.handle_git_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.servers.open {
                     self.handle_servers_key(&event.logical_key, event.physical_key, text, event_loop);
-                } else if self.env.open {
-                    self.handle_env_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.commands.open {
                     self.handle_commands_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.monitor.open {
                     self.handle_monitor_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.usage.open {
                     self.handle_usage_key(&event.logical_key, event.physical_key, event_loop);
+                } else if self.markdown.open {
+                    self.handle_markdown_key(&event.logical_key, event.physical_key, text, event_loop);
                 } else if self.search.open {
                     self.handle_search_key(&event.logical_key, event.physical_key, text);
                 } else {
@@ -2053,10 +2104,13 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     || self.monitor.open
                     || self.commands.open
                     || self.servers.open
-                    || self.env.open
                     || self.settings.open
                     || self.docker.open
-                    || self.git.open;
+                    || self.git.open
+                    || self.markdown.open;
+                if self.markdown.open {
+                    self.handle_markdown_hover(position.x, position.y);
+                }
                 let over_agents_resize = self.cfg.show_agents_sidebar
                     && !overlay_open
                     && self
@@ -2229,21 +2283,15 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     return;
                                 }
                             }
-                            if let Some(r) = self.hit_zones.env_btn {
-                                if r.contains(px, py) {
-                                    self.toggle_env_tab();
-                                    return;
-                                }
-                            }
                             if let Some(r) = self.hit_zones.new_tab_btn {
                                 if r.contains(px, py) {
                                     self.usage.open = false;
                                     self.monitor.open = false;
                                     self.commands.open = false;
                                     self.servers.open = false;
-                                    self.env.open = false;
                                     self.docker.open = false;
                                     self.git.open = false;
+                                    self.markdown.open = false;
                                     self.settings.close();
                                     let cwd =
                                         self.tabs.get(self.active_tab).and_then(|t| t.cwd_path());
@@ -2266,9 +2314,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     self.monitor.open = false;
                                     self.commands.open = false;
                                     self.servers.open = false;
-                                    self.env.open = false;
                                     self.docker.open = false;
                                     self.git.open = false;
+                                    self.markdown.open = false;
                                     self.settings.close();
                                     self.select_tab(idx);
                                     if is_double {
@@ -2503,9 +2551,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                             return;
                         }
 
-                        // Clicks inside full-screen Env Editor view
-                        if self.env.open {
-                            self.handle_env_click(px, py);
+                        // Clicks inside full-screen Markdown viewer
+                        if self.markdown.open {
+                            self.handle_markdown_click(px, py);
                             return;
                         }
 
@@ -2843,6 +2891,18 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     }
                                     return;
                                 }
+                                ClickTarget::File(path)
+                                    if is_markdown_path(&path) && self.modifiers.alt_key() =>
+                                {
+                                    self.open_path(&path);
+                                    return;
+                                }
+                                ClickTarget::File(path)
+                                    if is_markdown_path(&path) && self.cmd_or_ctrl() =>
+                                {
+                                    self.open_markdown_file(path);
+                                    return;
+                                }
                                 ClickTarget::File(path) if self.cmd_or_ctrl() => {
                                     self.open_path(&path);
                                     return;
@@ -3077,28 +3137,14 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     self.request_redraw();
                     return;
                 }
-                if self.env.open {
-                    let lines = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y as isize,
-                        MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as isize,
+                if self.markdown.open {
+                    let delta_px = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => (-y * 42.0).round() as i32,
+                        MouseScrollDelta::PixelDelta(p) => (-p.y).round() as i32,
                     };
-                    let (px, py) = self.cursor_pos;
-                    let over_vars = self
-                        .hit_zones
-                        .env_var_area
-                        .is_some_and(|r| r.contains(px, py));
-                    let (scroll, len) = if over_vars {
-                        (&mut self.env.var_scroll, self.env.rows.len())
-                    } else {
-                        (&mut self.env.file_scroll, self.env.manager.entries.len())
-                    };
-                    let max_scroll = len.saturating_sub(1);
-                    if lines > 0 {
-                        *scroll = scroll.saturating_sub(lines as usize);
-                    } else if lines < 0 {
-                        *scroll = scroll.saturating_add((-lines) as usize).min(max_scroll);
+                    if delta_px != 0 {
+                        self.scroll_markdown(delta_px);
                     }
-                    self.request_redraw();
                     return;
                 }
                 if self.servers.open {
@@ -3107,25 +3153,59 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         MouseScrollDelta::PixelDelta(p) => (p.y / 24.0).round() as isize,
                     };
                     let (px, py) = self.cursor_pos;
+                    let over_env_vars = self
+                        .hit_zones
+                        .srv_env_var_area
+                        .is_some_and(|r| r.contains(px, py));
+                    let over_stacks = self
+                        .hit_zones
+                        .srv_stack_area
+                        .is_some_and(|r| r.contains(px, py));
                     let over_commands = self
                         .hit_zones
                         .srv_cmd_area
                         .is_some_and(|r| r.contains(px, py));
-                    let (scroll, len) = if over_commands {
+                    if over_env_vars {
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            let max_scroll = env.rows.len().saturating_sub(1);
+                            if lines > 0 {
+                                env.var_scroll = env.var_scroll.saturating_sub(lines as usize);
+                            } else if lines < 0 {
+                                env.var_scroll = env.var_scroll.saturating_add((-lines) as usize).min(max_scroll);
+                            }
+                        }
+                    } else if over_stacks {
+                        let n = self
+                            .servers
+                            .selected_id()
+                            .and_then(|id| self.servers.inspections.get(&id))
+                            .and_then(|c| c.inspection.as_ref())
+                            .map_or(0, |i| i.stacks.len());
+                        let max_scroll = n.saturating_sub(1);
+                        if lines > 0 {
+                            self.servers.stack_scroll = self.servers.stack_scroll.saturating_sub(lines as usize);
+                        } else if lines < 0 {
+                            self.servers.stack_scroll = self.servers.stack_scroll.saturating_add((-lines) as usize).min(max_scroll);
+                        }
+                    } else if over_commands {
                         let n = self
                             .servers
                             .selected_id()
                             .and_then(|id| self.servers.manager.find_by_id(id))
                             .map_or(0, |s| s.commands.len());
-                        (&mut self.servers.cmd_scroll, n)
+                        let max_scroll = n.saturating_sub(1);
+                        if lines > 0 {
+                            self.servers.cmd_scroll = self.servers.cmd_scroll.saturating_sub(lines as usize);
+                        } else if lines < 0 {
+                            self.servers.cmd_scroll = self.servers.cmd_scroll.saturating_add((-lines) as usize).min(max_scroll);
+                        }
                     } else {
-                        (&mut self.servers.scroll, self.servers.manager.entries.len())
-                    };
-                    let max_scroll = len.saturating_sub(1);
-                    if lines > 0 {
-                        *scroll = scroll.saturating_sub(lines as usize);
-                    } else if lines < 0 {
-                        *scroll = scroll.saturating_add((-lines) as usize).min(max_scroll);
+                        let max_scroll = self.servers.manager.entries.len().saturating_sub(1);
+                        if lines > 0 {
+                            self.servers.scroll = self.servers.scroll.saturating_sub(lines as usize);
+                        } else if lines < 0 {
+                            self.servers.scroll = self.servers.scroll.saturating_add((-lines) as usize).min(max_scroll);
+                        }
                     }
                     self.request_redraw();
                     return;

@@ -1095,6 +1095,7 @@ fn strip_line_col_suffix(s: &str) -> &str {
 
 fn decode_file_url(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
+    let rest = rest.split(['#', '?']).next().unwrap_or(rest);
     let path_part = if rest.starts_with('/') {
         rest
     } else if let Some(idx) = rest.find('/') {

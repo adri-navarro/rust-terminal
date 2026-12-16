@@ -1,12 +1,12 @@
 pub mod commands_ctrl;
 pub mod commands_render;
 pub mod docker_ctrl;
-pub mod env_ctrl;
-pub mod env_render;
 pub mod git_ctrl;
 pub mod git_render;
 pub mod history_ctrl;
 pub mod history_render;
+pub mod markdown_ctrl;
+pub mod markdown_render;
 pub mod monitor_ctrl;
 pub mod monitor_render;
 pub mod search_ctrl;

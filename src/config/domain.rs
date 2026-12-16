@@ -438,8 +438,6 @@ pub const DEFAULT_GIT_FONT_SIZE: f32 = 18.0;
 pub const DEFAULT_SHORTCUT_GIT: &str = "Ctrl+G";
 pub const DEFAULT_SERVERS_FONT_SIZE: f32 = DEFAULT_COMMANDS_FONT_SIZE;
 pub const DEFAULT_SHORTCUT_SERVERS: &str = "Ctrl+Shift+O";
-pub const DEFAULT_ENV_FONT_SIZE: f32 = DEFAULT_COMMANDS_FONT_SIZE;
-pub const DEFAULT_SHORTCUT_ENV: &str = "Ctrl+Shift+E";
 pub const DEFAULT_AGENTS_SIDEBAR_WIDTH: usize = 264;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,8 +458,6 @@ pub struct Config {
     pub shortcut_git: String,
     pub servers_font_size: f32,
     pub shortcut_servers: String,
-    pub env_font_size: f32,
-    pub shortcut_env: String,
     pub git_scan_roots: Vec<String>,
     pub font_path: Option<String>,
     pub line_height: f32,
@@ -498,8 +494,6 @@ impl Default for Config {
             shortcut_git: DEFAULT_SHORTCUT_GIT.to_string(),
             servers_font_size: DEFAULT_SERVERS_FONT_SIZE,
             shortcut_servers: DEFAULT_SHORTCUT_SERVERS.to_string(),
-            env_font_size: DEFAULT_ENV_FONT_SIZE,
-            shortcut_env: DEFAULT_SHORTCUT_ENV.to_string(),
             git_scan_roots: Vec::new(),
             font_path: None,
             line_height: 1.25,
@@ -554,10 +548,5 @@ impl Config {
     pub fn servers_shortcut(&self) -> Shortcut {
         Shortcut::parse(&self.shortcut_servers)
             .unwrap_or_else(|| Shortcut::parse(DEFAULT_SHORTCUT_SERVERS).unwrap())
-    }
-
-    pub fn env_shortcut(&self) -> Shortcut {
-        Shortcut::parse(&self.shortcut_env)
-            .unwrap_or_else(|| Shortcut::parse(DEFAULT_SHORTCUT_ENV).unwrap())
     }
 }

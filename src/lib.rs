@@ -5,6 +5,7 @@ pub mod docker;
 pub mod env_editor;
 pub mod git;
 pub mod history;
+pub mod markdown;
 pub mod monitor;
 pub mod servers;
 pub mod shell;

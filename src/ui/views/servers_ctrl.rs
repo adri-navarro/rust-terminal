@@ -1,12 +1,20 @@
 //! Servers tab state & keyboard / mouse controller.
 
-use crate::servers::{ServerError, ServerManager, ssh_argv};
+use crate::env_editor::EnvDocument;
+use crate::servers::{
+    RemoteStack, ServerError, ServerInspection, ServerManager, inspect_server, read_remote_env,
+    remote_file_name, ssh_argv, write_remote_env,
+};
 use crate::terminal::TerminalTab;
-use crate::ui::app::{CONFIRM_WINDOW, TerminalApp};
+use crate::ui::app::{CONFIRM_WINDOW, TerminalApp, UserEvent};
 use crate::ui::key_encoding::matches_shortcut_key;
-use crate::ui::renderer::{ServerDeleteTarget, ServerFormFieldView, ServerFormView};
+use crate::ui::renderer::{
+    EnvVarField, EnvVarRowView, RemoteEnvView, ServerDeleteTarget, ServerDetailSubtab,
+    ServerFormFieldView, ServerFormView,
+};
 use crate::ui::text_input::TextInput;
 use crate::ui::widgets::text_input_key::{TextInputOutcome, apply_text_input_key};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
@@ -95,15 +103,195 @@ impl ServerFormState {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ServerInspectionCache {
+    pub(crate) inspection: Option<ServerInspection>,
+    pub(crate) inspecting: bool,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) struct EnvVarRowInput {
+    pub(crate) key: TextInput,
+    pub(crate) value: TextInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteEnvDiscardAction {
+    Back,
+    SelectFile(usize),
+    Reload,
+    SwitchServer(usize),
+}
+
+pub(crate) struct RemoteEnvEditorState {
+    pub(crate) server_id: u64,
+    pub(crate) stack_name: String,
+    pub(crate) working_dir: String,
+    pub(crate) config_files: Vec<String>,
+    pub(crate) env_files: Vec<String>,
+    pub(crate) active_file_idx: usize,
+    pub(crate) doc: EnvDocument,
+    pub(crate) rows: Vec<EnvVarRowInput>,
+    pub(crate) var_scroll: usize,
+    pub(crate) focused_var: Option<(usize, EnvVarField)>,
+    pub(crate) dirty: bool,
+    pub(crate) mask_values: bool,
+    pub(crate) loading: bool,
+    pub(crate) saving: bool,
+    pub(crate) just_saved: bool,
+    pub(crate) io_error: Option<String>,
+    pub(crate) pending_discard: Option<(RemoteEnvDiscardAction, Instant)>,
+}
+
+impl RemoteEnvEditorState {
+    pub(crate) fn new(server_id: u64, stack: &RemoteStack) -> Self {
+        Self {
+            server_id,
+            stack_name: stack.name.clone(),
+            working_dir: stack.working_dir.clone(),
+            config_files: stack.config_files.clone(),
+            env_files: stack.env_files.clone(),
+            active_file_idx: 0,
+            doc: EnvDocument::empty(),
+            rows: Vec::new(),
+            var_scroll: 0,
+            focused_var: None,
+            dirty: false,
+            mask_values: true,
+            loading: true,
+            saving: false,
+            just_saved: false,
+            io_error: None,
+            pending_discard: None,
+        }
+    }
+
+    pub(crate) fn active_path(&self) -> Option<&str> {
+        self.env_files.get(self.active_file_idx).map(String::as_str)
+    }
+
+    pub(crate) fn compose_up_cmd(&self) -> String {
+        let tmp = RemoteStack {
+            name: self.stack_name.clone(),
+            working_dir: self.working_dir.clone(),
+            config_files: self.config_files.clone(),
+            containers: Vec::new(),
+            env_files: Vec::new(),
+        };
+        tmp.compose_up_cmd()
+    }
+
+    pub(crate) fn load_content(&mut self, content: &str) {
+        self.doc = EnvDocument::parse(content);
+        self.rows = self
+            .doc
+            .vars()
+            .into_iter()
+            .map(|v| EnvVarRowInput {
+                key: TextInput::from_string(v.key.clone()),
+                value: TextInput::from_string(v.value.clone()),
+            })
+            .collect();
+        self.var_scroll = 0;
+        self.focused_var = None;
+        self.dirty = false;
+        self.loading = false;
+        self.io_error = None;
+        self.pending_discard = None;
+    }
+
+    pub(crate) fn add_variable(&mut self, page_rows: usize) {
+        let idx = self.doc.push_var(String::new(), String::new());
+        self.rows.push(EnvVarRowInput {
+            key: TextInput::new(),
+            value: TextInput::new(),
+        });
+        self.dirty = true;
+        self.just_saved = false;
+        self.focused_var = Some((idx, EnvVarField::Key));
+        self.var_scroll = scroll_for_selection(idx, self.var_scroll, page_rows);
+    }
+
+    pub(crate) fn delete_variable(&mut self, idx: usize) -> bool {
+        if idx >= self.rows.len() {
+            return false;
+        }
+        self.doc.remove_var(idx);
+        self.rows.remove(idx);
+        self.dirty = true;
+        self.just_saved = false;
+        self.focused_var = match self.focused_var {
+            Some((r, _)) if r == idx => None,
+            Some((r, f)) if r > idx => Some((r - 1, f)),
+            other => other,
+        };
+        let max_scroll = self.rows.len().saturating_sub(1);
+        self.var_scroll = self.var_scroll.min(max_scroll);
+        true
+    }
+
+    pub(crate) fn sync_row_to_doc(&mut self, idx: usize) {
+        if let (Some(row), Some(var)) = (self.rows.get(idx), self.doc.var_at_mut(idx)) {
+            if var.key != row.key.as_str() {
+                var.key = row.key.as_str().to_string();
+                self.dirty = true;
+                self.just_saved = false;
+            }
+            if var.value != row.value.as_str() {
+                var.value = row.value.as_str().to_string();
+                self.dirty = true;
+                self.just_saved = false;
+            }
+        }
+    }
+
+    pub(crate) fn duplicate_keys(&self) -> HashSet<String> {
+        self.doc.duplicate_keys()
+    }
+
+    pub(crate) fn view(&self) -> RemoteEnvView<'_> {
+        RemoteEnvView {
+            stack_name: &self.stack_name,
+            env_files: &self.env_files,
+            active_file_idx: self.active_file_idx,
+            var_scroll: self.var_scroll,
+            rows: self
+                .rows
+                .iter()
+                .map(|r| EnvVarRowView {
+                    key: r.key.as_str(),
+                    key_cursor: r.key.cursor(),
+                    value: r.value.as_str(),
+                    value_cursor: r.value.cursor(),
+                })
+                .collect(),
+            duplicate_keys: self.duplicate_keys(),
+            focused_var: self.focused_var,
+            dirty: self.dirty,
+            mask_values: self.mask_values,
+            loading: self.loading,
+            saving: self.saving,
+            just_saved: self.just_saved,
+            io_error: self.io_error.as_deref(),
+        }
+    }
+}
+
 pub(crate) struct ServersTabState {
     pub(crate) open: bool,
     pub(crate) manager: ServerManager,
     pub(crate) selected: usize,
     pub(crate) scroll: usize,
     pub(crate) cmd_scroll: usize,
+    pub(crate) stack_scroll: usize,
+    pub(crate) subtab: ServerDetailSubtab,
     pub(crate) form: Option<ServerFormState>,
     /// First press of a delete, waiting for the second one within `CONFIRM_WINDOW`.
     pub(crate) pending_delete: Option<(ServerDeleteTarget, Instant)>,
+    /// Per-server cached VPS inspection results.
+    pub(crate) inspections: HashMap<u64, ServerInspectionCache>,
+    /// Embedded remote `.env` editor when inspecting a stack's `.env` file.
+    pub(crate) remote_env: Option<RemoteEnvEditorState>,
 }
 
 impl ServersTabState {
@@ -114,8 +302,12 @@ impl ServersTabState {
             selected: 0,
             scroll: 0,
             cmd_scroll: 0,
+            stack_scroll: 0,
+            subtab: ServerDetailSubtab::Projects,
             form: None,
             pending_delete: None,
+            inspections: HashMap::new(),
+            remote_env: None,
         }
     }
 
@@ -124,6 +316,7 @@ impl ServersTabState {
         self.selected = clamp_index(self.selected, len);
         self.scroll = self.scroll.min(self.selected);
         self.cmd_scroll = 0;
+        self.stack_scroll = 0;
         // A form belongs to the server shown when it was opened.
         self.form = None;
     }
@@ -136,8 +329,10 @@ impl ServersTabState {
         self.selected = (self.selected as isize + delta).clamp(0, (len - 1) as isize) as usize;
         self.scroll = scroll_for_selection(self.selected, self.scroll, page_rows);
         self.cmd_scroll = 0;
+        self.stack_scroll = 0;
         self.pending_delete = None;
         self.form = None;
+        self.remote_env = None;
     }
 
     /// Selects the server with `id` (if present) and scrolls it into view.
@@ -146,6 +341,7 @@ impl ServersTabState {
             self.selected = pos;
             self.scroll = scroll_for_selection(pos, self.scroll, page_rows);
             self.cmd_scroll = 0;
+            self.stack_scroll = 0;
         }
     }
 
@@ -153,16 +349,24 @@ impl ServersTabState {
         self.manager.entries.get(self.selected).map(|s| s.id)
     }
 
-    /// True once while `pending_delete` is expired, clearing it. Lets the event loop redraw
-    /// when an armed "Sure?" button should revert.
+    /// True once while `pending_delete` (or remote-env discard) is expired, clearing it.
     pub(crate) fn expire_pending_delete(&mut self) -> bool {
-        match self.pending_delete {
-            Some((_, since)) if since.elapsed() >= CONFIRM_WINDOW => {
+        let mut changed = false;
+        if let Some((_, since)) = self.pending_delete {
+            if since.elapsed() >= CONFIRM_WINDOW {
                 self.pending_delete = None;
-                true
+                changed = true;
             }
-            _ => false,
         }
+        if let Some(env) = self.remote_env.as_mut() {
+            if let Some((_, since)) = env.pending_discard {
+                if since.elapsed() >= CONFIRM_WINDOW {
+                    env.pending_discard = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -617,6 +821,308 @@ impl TerminalApp {
         }
     }
 
+    /// Launches a background SSH inspection of `server_id` (single SSH call).
+    pub(crate) fn inspect_server_async(&mut self, server_id: u64) {
+        let Some(server) = self.servers.manager.find_by_id(server_id).cloned() else {
+            return;
+        };
+        let cache = self.servers.inspections.entry(server_id).or_default();
+        if cache.inspecting {
+            return;
+        }
+        cache.inspecting = true;
+        cache.error = None;
+        self.request_redraw();
+
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = inspect_server(&server);
+            let _ = proxy.send_event(UserEvent::ServerInspected { server_id, result });
+        });
+    }
+
+    /// Auto-inspects the currently selected server once if it has never been inspected yet.
+    pub(crate) fn maybe_auto_inspect_selected_server(&mut self) {
+        let Some(server_id) = self.servers.selected_id() else {
+            return;
+        };
+        let needs = match self.servers.inspections.get(&server_id) {
+            None => true,
+            Some(c) => c.inspection.is_none() && !c.inspecting && c.error.is_none(),
+        };
+        if needs {
+            self.inspect_server_async(server_id);
+        }
+    }
+
+    pub(crate) fn on_server_inspected(
+        &mut self,
+        server_id: u64,
+        result: Result<ServerInspection, String>,
+    ) {
+        let cache = self.servers.inspections.entry(server_id).or_default();
+        cache.inspecting = false;
+        match result {
+            Ok(insp) => {
+                cache.inspection = Some(insp);
+                cache.error = None;
+            }
+            Err(err) => {
+                cache.error = Some(err);
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// Opens the embedded remote `.env` editor for stack `stack_index` on `server_id`.
+    pub(crate) fn open_stack_env(&mut self, server_id: u64, stack_index: usize) {
+        let Some(stack) = self
+            .servers
+            .inspections
+            .get(&server_id)
+            .and_then(|c| c.inspection.as_ref())
+            .and_then(|i| i.stacks.get(stack_index))
+            .cloned()
+        else {
+            return;
+        };
+        if stack.env_files.is_empty() {
+            self.show_toast(format!("No .env files found in {}", stack.name));
+            return;
+        }
+        let first_path = stack.env_files[0].clone();
+        self.servers.form = None;
+        self.servers.pending_delete = None;
+        self.servers.remote_env = Some(RemoteEnvEditorState::new(server_id, &stack));
+        self.load_remote_env_async(server_id, first_path);
+    }
+
+    fn load_remote_env_async(&mut self, server_id: u64, path: String) {
+        let Some(server) = self.servers.manager.find_by_id(server_id).cloned() else {
+            return;
+        };
+        if let Some(env) = self.servers.remote_env.as_mut() {
+            env.loading = true;
+            env.io_error = None;
+            env.focused_var = None;
+            env.pending_discard = None;
+        }
+        self.request_redraw();
+
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = read_remote_env(&server, &path);
+            let _ = proxy.send_event(UserEvent::ServerEnvLoaded {
+                server_id,
+                path,
+                result,
+            });
+        });
+    }
+
+    pub(crate) fn on_server_env_loaded(
+        &mut self,
+        server_id: u64,
+        path: String,
+        result: Result<String, String>,
+    ) {
+        let Some(env) = self.servers.remote_env.as_mut() else {
+            return;
+        };
+        if env.server_id != server_id || env.active_path() != Some(path.as_str()) {
+            return;
+        }
+        match result {
+            Ok(content) => {
+                env.load_content(&content);
+            }
+            Err(err) => {
+                env.loading = false;
+                env.io_error = Some(err);
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn save_remote_env_async(&mut self) {
+        let Some(env) = self.servers.remote_env.as_mut() else {
+            return;
+        };
+        if env.loading || env.saving {
+            return;
+        }
+        let Some(path) = env.active_path().map(String::from) else {
+            return;
+        };
+        let server_id = env.server_id;
+        // Reject empty keys so we never write a broken .env to the VPS.
+        if let Some((idx, _)) = env
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(_, r)| r.key.as_str().trim().is_empty())
+        {
+            let page = self.hit_zones.srv_env_var_page_rows.max(1);
+            env.focused_var = Some((idx, EnvVarField::Key));
+            env.var_scroll = scroll_for_selection(idx, env.var_scroll, page);
+            self.show_toast(format!("Key cannot be empty (row {})", idx + 1));
+            return;
+        }
+        let content = env.doc.serialize();
+        env.saving = true;
+        env.io_error = None;
+        env.pending_discard = None;
+        self.request_redraw();
+
+        let Some(server) = self.servers.manager.find_by_id(server_id).cloned() else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = write_remote_env(&server, &path, &content);
+            let _ = proxy.send_event(UserEvent::ServerEnvSaved {
+                server_id,
+                path,
+                result,
+            });
+        });
+    }
+
+    pub(crate) fn on_server_env_saved(
+        &mut self,
+        server_id: u64,
+        path: String,
+        result: Result<(), String>,
+    ) {
+        let Some(env) = self.servers.remote_env.as_mut() else {
+            return;
+        };
+        if env.server_id != server_id || env.active_path() != Some(path.as_str()) {
+            return;
+        }
+        env.saving = false;
+        match result {
+            Ok(()) => {
+                env.dirty = false;
+                env.just_saved = true;
+                env.io_error = None;
+                let fname = remote_file_name(&path);
+                let stack = env.stack_name.clone();
+                self.show_toast(format!("Saved {stack}/{fname} — click Apply (up -d) to reload"));
+            }
+            Err(err) => {
+                env.io_error = Some(err.clone());
+                self.show_toast(format!("Save failed: {err}"));
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn confirm_remote_env_discard(&mut self, action: RemoteEnvDiscardAction, hint: &str) -> bool {
+        let Some(env) = self.servers.remote_env.as_mut() else {
+            return true;
+        };
+        if !env.dirty {
+            return true;
+        }
+        let confirmed = matches!(
+            env.pending_discard,
+            Some((prev, since)) if prev == action && since.elapsed() < CONFIRM_WINDOW
+        );
+        if confirmed {
+            env.pending_discard = None;
+            return true;
+        }
+        env.pending_discard = Some((action, Instant::now()));
+        self.show_toast(hint);
+        false
+    }
+
+    pub(crate) fn close_remote_env_editor(&mut self) {
+        if !self.confirm_remote_env_discard(
+            RemoteEnvDiscardAction::Back,
+            "Unsaved .env changes — Save (Cmd/Ctrl+S) or press Back/Esc again to discard",
+        ) {
+            return;
+        }
+        self.servers.remote_env = None;
+        self.request_redraw();
+    }
+
+    pub(crate) fn select_remote_env_file(&mut self, file_idx: usize) {
+        let Some(env) = self.servers.remote_env.as_ref() else {
+            return;
+        };
+        if file_idx >= env.env_files.len() || file_idx == env.active_file_idx {
+            return;
+        }
+        if !self.confirm_remote_env_discard(
+            RemoteEnvDiscardAction::SelectFile(file_idx),
+            "Unsaved .env changes — click file again to discard",
+        ) {
+            return;
+        }
+        let (server_id, path) = if let Some(env) = self.servers.remote_env.as_mut() {
+            env.active_file_idx = file_idx;
+            env.just_saved = false;
+            (env.server_id, env.env_files[file_idx].clone())
+        } else {
+            return;
+        };
+        self.load_remote_env_async(server_id, path);
+    }
+
+    pub(crate) fn reload_remote_env_file(&mut self) {
+        if !self.confirm_remote_env_discard(
+            RemoteEnvDiscardAction::Reload,
+            "Unsaved .env changes — click Reload again to discard",
+        ) {
+            return;
+        }
+        let Some((server_id, path)) = self
+            .servers
+            .remote_env
+            .as_ref()
+            .and_then(|e| e.active_path().map(|p| (e.server_id, p.to_string())))
+        else {
+            return;
+        };
+        self.load_remote_env_async(server_id, path);
+    }
+
+    /// Runs a stack command (`up -d`, `logs`, or `cd <dir>`) in a dedicated SSH terminal tab.
+    pub(crate) fn run_stack_ssh_cmd(&mut self, server_id: u64, title_suffix: &str, command: &str) {
+        let Some(server) = self.servers.manager.find_by_id(server_id) else {
+            return;
+        };
+        let tab_title = format!("{}: {}", server.display_name(), title_suffix);
+        let home = dirs::home_dir();
+        let remote_opt = if command.trim().is_empty() { None } else { Some(command) };
+        let argv = ssh_argv(server, remote_opt, home.as_deref());
+        let (cols, rows) = self.grid_dims();
+        match TerminalTab::spawn_program(
+            cols,
+            rows,
+            self.cfg.scrollback_lines,
+            &argv,
+            home.as_deref(),
+            self.pty_wake_fn(),
+        ) {
+            Ok(mut tab) => {
+                tab.server_id = Some(server_id);
+                tab.custom_title = Some(tab_title.clone());
+                self.tabs.push(tab);
+                let idx = self.tabs.len() - 1;
+                self.select_tab(idx);
+                self.servers.open = false;
+                self.last_input = Instant::now();
+                self.cursor_blink_on = true;
+                self.show_toast(tab_title);
+            }
+            Err(e) => self.show_toast(format!("Tab error: {e}")),
+        }
+    }
+
     /// Mouse click inside the Servers tab. Always consumes the click (full-screen view).
     pub(crate) fn handle_servers_click(&mut self, px: f64, py: f64) {
         // Any click disarms a pending delete unless it lands on the matching delete button.
@@ -653,9 +1159,18 @@ impl TerminalApp {
         for row in rows {
             if row.row_rect.contains(px, py) {
                 if self.servers.selected != row.index {
+                    if !self.confirm_remote_env_discard(
+                        RemoteEnvDiscardAction::SwitchServer(row.index),
+                        "Unsaved .env changes — click server again to discard",
+                    ) {
+                        return;
+                    }
                     self.servers.selected = row.index;
                     self.servers.cmd_scroll = 0;
+                    self.servers.stack_scroll = 0;
                     self.servers.form = None;
+                    self.servers.remote_env = None;
+                    self.maybe_auto_inspect_selected_server();
                 }
                 self.request_redraw();
                 return;
@@ -665,6 +1180,10 @@ impl TerminalApp {
         let Some(server_id) = self.servers.selected_id() else {
             return;
         };
+        if self.hit_zones.srv_refresh_btn.is_some_and(|r| r.contains(px, py)) {
+            self.inspect_server_async(server_id);
+            return;
+        }
         if self.hit_zones.srv_connect_btn.is_some_and(|r| r.contains(px, py)) {
             self.connect_server(server_id);
             return;
@@ -678,6 +1197,161 @@ impl TerminalApp {
             self.delete_selected_server(server_id);
             return;
         }
+
+        // Embedded remote `.env` editor clicks
+        if self.servers.remote_env.is_some() {
+            if self.hit_zones.srv_env_back_btn.is_some_and(|r| r.contains(px, py)) {
+                self.close_remote_env_editor();
+                return;
+            }
+            let file_btns = self.hit_zones.srv_env_file_btns.clone();
+            for (idx, r) in file_btns {
+                if r.contains(px, py) {
+                    self.select_remote_env_file(idx);
+                    return;
+                }
+            }
+            if self.hit_zones.srv_env_add_var_btn.is_some_and(|r| r.contains(px, py)) {
+                let page = self.hit_zones.srv_env_var_page_rows.max(1);
+                if let Some(env) = self.servers.remote_env.as_mut() {
+                    if !env.loading && !env.saving {
+                        env.add_variable(page);
+                    }
+                }
+                self.touch_input();
+                return;
+            }
+            if self.hit_zones.srv_env_mask_btn.is_some_and(|r| r.contains(px, py)) {
+                if let Some(env) = self.servers.remote_env.as_mut() {
+                    env.mask_values = !env.mask_values;
+                }
+                self.request_redraw();
+                return;
+            }
+            if self.hit_zones.srv_env_reload_btn.is_some_and(|r| r.contains(px, py)) {
+                self.reload_remote_env_file();
+                return;
+            }
+            if self.hit_zones.srv_env_save_btn.is_some_and(|r| r.contains(px, py)) {
+                self.save_remote_env_async();
+                return;
+            }
+            if self.hit_zones.srv_env_apply_btn.is_some_and(|r| r.contains(px, py)) {
+                if let Some((sid, stack_name, cmd)) = self
+                    .servers
+                    .remote_env
+                    .as_ref()
+                    .map(|e| (e.server_id, e.stack_name.clone(), e.compose_up_cmd()))
+                {
+                    self.run_stack_ssh_cmd(sid, &format!("{stack_name} up -d"), &cmd);
+                }
+                return;
+            }
+            let var_rows = self.hit_zones.srv_env_var_rows.clone();
+            for row in var_rows {
+                if row.delete_btn.contains(px, py) {
+                    if let Some(env) = self.servers.remote_env.as_mut() {
+                        if env.delete_variable(row.index) {
+                            self.request_redraw();
+                        }
+                    }
+                    return;
+                }
+                if row.key_rect.contains(px, py) {
+                    if let Some(env) = self.servers.remote_env.as_mut() {
+                        env.focused_var = Some((row.index, EnvVarField::Key));
+                        if let Some(r) = env.rows.get_mut(row.index) {
+                            r.key.move_end();
+                        }
+                    }
+                    self.touch_input();
+                    return;
+                }
+                if row.value_rect.contains(px, py) {
+                    if let Some(env) = self.servers.remote_env.as_mut() {
+                        env.focused_var = Some((row.index, EnvVarField::Value));
+                        if let Some(r) = env.rows.get_mut(row.index) {
+                            r.value.move_end();
+                        }
+                    }
+                    self.touch_input();
+                    return;
+                }
+            }
+            if let Some(env) = self.servers.remote_env.as_mut() {
+                if env.focused_var.take().is_some() {
+                    self.request_redraw();
+                }
+            }
+            return;
+        }
+
+        // Sub-tabs: Projects | Commands
+        if self.hit_zones.srv_subtab_projects_btn.is_some_and(|r| r.contains(px, py)) {
+            self.servers.subtab = ServerDetailSubtab::Projects;
+            self.request_redraw();
+            return;
+        }
+        if self.hit_zones.srv_subtab_commands_btn.is_some_and(|r| r.contains(px, py)) {
+            self.servers.subtab = ServerDetailSubtab::Commands;
+            self.request_redraw();
+            return;
+        }
+
+        // VPS Stacks actions
+        if self.servers.subtab == ServerDetailSubtab::Projects {
+            let stack_rows = self.hit_zones.srv_stack_rows.clone();
+            for row in stack_rows {
+                if row.env_btn.is_some_and(|r| r.contains(px, py)) {
+                    self.open_stack_env(server_id, row.stack_index);
+                    return;
+                }
+                if row.up_btn.is_some_and(|r| r.contains(px, py)) {
+                    if let Some(stack) = self
+                        .servers
+                        .inspections
+                        .get(&server_id)
+                        .and_then(|c| c.inspection.as_ref())
+                        .and_then(|i| i.stacks.get(row.stack_index))
+                        .cloned()
+                    {
+                        let cmd = stack.compose_up_cmd();
+                        self.run_stack_ssh_cmd(server_id, &format!("{} up -d", stack.name), &cmd);
+                    }
+                    return;
+                }
+                if row.logs_btn.is_some_and(|r| r.contains(px, py)) {
+                    if let Some(stack) = self
+                        .servers
+                        .inspections
+                        .get(&server_id)
+                        .and_then(|c| c.inspection.as_ref())
+                        .and_then(|i| i.stacks.get(row.stack_index))
+                        .cloned()
+                    {
+                        let cmd = stack.compose_logs_cmd();
+                        self.run_stack_ssh_cmd(server_id, &format!("{} logs", stack.name), &cmd);
+                    }
+                    return;
+                }
+                if row.shell_btn.is_some_and(|r| r.contains(px, py)) {
+                    if let Some(stack) = self
+                        .servers
+                        .inspections
+                        .get(&server_id)
+                        .and_then(|c| c.inspection.as_ref())
+                        .and_then(|i| i.stacks.get(row.stack_index))
+                        .cloned()
+                    {
+                        let cmd = stack.shell_cmd();
+                        self.run_stack_ssh_cmd(server_id, &stack.name, &cmd);
+                    }
+                    return;
+                }
+            }
+        }
+
+        // Saved commands actions
         if self.hit_zones.srv_cmd_add_btn.is_some_and(|r| r.contains(px, py)) {
             self.open_add_server_command_form(server_id);
             return;
@@ -752,6 +1426,184 @@ impl TerminalApp {
             return;
         }
 
+        // When the embedded remote `.env` editor is open, route its shortcuts & inline editing.
+        if self.servers.remote_env.is_some() {
+            // Cmd/Ctrl+S saves immediately from anywhere in the remote `.env` editor
+            if self.cmd_or_ctrl()
+                && !alt
+                && !shift
+                && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("s"))
+            {
+                self.save_remote_env_async();
+                return;
+            }
+
+            if let Some((row_idx, field)) = self.servers.remote_env.as_ref().and_then(|e| e.focused_var) {
+                let page = self.hit_zones.srv_env_var_page_rows.max(1);
+                match key {
+                    Key::Named(NamedKey::Escape) => {
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            env.focused_var = None;
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    Key::Named(NamedKey::Tab) => {
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            let row_count = env.rows.len();
+                            if row_count > 0 {
+                                let next = if shift {
+                                    match field {
+                                        EnvVarField::Value => (row_idx, EnvVarField::Key),
+                                        EnvVarField::Key => {
+                                            let prev_row = if row_idx == 0 { row_count - 1 } else { row_idx - 1 };
+                                            (prev_row, EnvVarField::Value)
+                                        }
+                                    }
+                                } else {
+                                    match field {
+                                        EnvVarField::Key => (row_idx, EnvVarField::Value),
+                                        EnvVarField::Value => ((row_idx + 1) % row_count, EnvVarField::Key),
+                                    }
+                                };
+                                env.focused_var = Some(next);
+                                env.var_scroll = scroll_for_selection(next.0, env.var_scroll, page);
+                            }
+                        }
+                        self.touch_input();
+                        return;
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            match field {
+                                EnvVarField::Key => {
+                                    env.focused_var = Some((row_idx, EnvVarField::Value));
+                                }
+                                EnvVarField::Value => {
+                                    if row_idx + 1 < env.rows.len() {
+                                        let next_row = row_idx + 1;
+                                        env.focused_var = Some((next_row, EnvVarField::Key));
+                                        env.var_scroll = scroll_for_selection(next_row, env.var_scroll, page);
+                                    } else {
+                                        env.add_variable(page);
+                                    }
+                                }
+                            }
+                        }
+                        self.touch_input();
+                        return;
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        if row_idx > 0 {
+                            if let Some(env) = self.servers.remote_env.as_mut() {
+                                let next_row = row_idx - 1;
+                                env.focused_var = Some((next_row, field));
+                                env.var_scroll = scroll_for_selection(next_row, env.var_scroll, page);
+                            }
+                            self.touch_input();
+                        }
+                        return;
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            if row_idx + 1 < env.rows.len() {
+                                let next_row = row_idx + 1;
+                                env.focused_var = Some((next_row, field));
+                                env.var_scroll = scroll_for_selection(next_row, env.var_scroll, page);
+                                self.touch_input();
+                            }
+                        }
+                        return;
+                    }
+                    _ if self.cmd_or_ctrl() && !alt && matches_shortcut_key(key, physical_key, 'v', KeyCode::KeyV) => {
+                        if let Some(clip) = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok()) {
+                            let pasted = if let Some(env) = self.servers.remote_env.as_mut() {
+                                if let Some(row) = env.rows.get_mut(row_idx) {
+                                    let input = match field {
+                                        EnvVarField::Key => &mut row.key,
+                                        EnvVarField::Value => &mut row.value,
+                                    };
+                                    input.insert_filtered(&clip)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if pasted {
+                                if let Some(env) = self.servers.remote_env.as_mut() {
+                                    env.sync_row_to_doc(row_idx);
+                                }
+                                self.touch_input();
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+
+                let super_held = self.super_held();
+                let outcome = self
+                    .servers
+                    .remote_env
+                    .as_mut()
+                    .and_then(|env| env.rows.get_mut(row_idx))
+                    .map_or(TextInputOutcome::Unhandled, |row| {
+                        let input = match field {
+                            EnvVarField::Key => &mut row.key,
+                            EnvVarField::Value => &mut row.value,
+                        };
+                        apply_text_input_key(input, key, text, ctrl, alt, super_held)
+                    });
+                if outcome != TextInputOutcome::Unhandled {
+                    if outcome == TextInputOutcome::Edited {
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            env.sync_row_to_doc(row_idx);
+                        }
+                    }
+                    self.touch_input();
+                }
+                return;
+            }
+
+            // Non-focused shortcuts while inside the remote `.env` editor
+            if self.try_handle_global_tab_shortcut(key, physical_key) {
+                return;
+            }
+            match key {
+                Key::Named(NamedKey::Escape) => {
+                    self.close_remote_env_editor();
+                    return;
+                }
+                Key::Character(c) if !ctrl && !alt && !self.super_held() => match c.as_str() {
+                    "n" | "N" => {
+                        let page = self.hit_zones.srv_env_var_page_rows.max(1);
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            if !env.loading && !env.saving {
+                                env.add_variable(page);
+                            }
+                        }
+                        self.touch_input();
+                        return;
+                    }
+                    "m" | "M" => {
+                        if let Some(env) = self.servers.remote_env.as_mut() {
+                            env.mask_values = !env.mask_values;
+                        }
+                        self.request_redraw();
+                        return;
+                    }
+                    "r" | "R" => {
+                        self.reload_remote_env_file();
+                        return;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            return;
+        }
+
         if self.try_handle_global_tab_shortcut(key, physical_key) {
             return;
         }
@@ -770,10 +1622,12 @@ impl TerminalApp {
             Key::Named(NamedKey::F2) => self.cycle_theme(),
             Key::Named(NamedKey::ArrowUp) => {
                 self.servers.move_selection(-1, page_rows);
+                self.maybe_auto_inspect_selected_server();
                 self.request_redraw();
             }
             Key::Named(NamedKey::ArrowDown) => {
                 self.servers.move_selection(1, page_rows);
+                self.maybe_auto_inspect_selected_server();
                 self.request_redraw();
             }
             Key::Named(NamedKey::Enter) => match selected {
@@ -807,6 +1661,11 @@ impl TerminalApp {
             },
             Key::Character(c) if !ctrl && !alt && !self.super_held() => match c.as_str() {
                 "a" | "A" | "n" | "N" => self.open_add_server_form(),
+                "r" | "R" => {
+                    if let Some(id) = selected {
+                        self.inspect_server_async(id);
+                    }
+                }
                 "e" | "E" => {
                     if let Some(id) = selected {
                         self.open_edit_server_form(id);
@@ -814,6 +1673,7 @@ impl TerminalApp {
                 }
                 "c" | "C" => {
                     if let Some(id) = selected {
+                        self.servers.subtab = ServerDetailSubtab::Commands;
                         self.open_add_server_command_form(id);
                     }
                 }
@@ -824,10 +1684,12 @@ impl TerminalApp {
                 }
                 "j" => {
                     self.servers.move_selection(1, page_rows);
+                    self.maybe_auto_inspect_selected_server();
                     self.request_redraw();
                 }
                 "k" => {
                     self.servers.move_selection(-1, page_rows);
+                    self.maybe_auto_inspect_selected_server();
                     self.request_redraw();
                 }
                 _ => {}

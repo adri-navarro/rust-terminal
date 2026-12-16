@@ -116,16 +116,9 @@ pub(crate) fn render_settings_view(
         (
             SettingsFontTarget::Servers,
             "Servers",
-            "Saved SSH servers & their commands",
+            "Saved SSH servers, VPS stacks & remote .env editor",
             cfg.servers_font_size,
             5usize,
-        ),
-        (
-            SettingsFontTarget::Env,
-            "Env Editor",
-            "Saved .env files & inline key/value editor",
-            cfg.env_font_size,
-            6usize,
         ),
     ];
     debug_assert_eq!(font_rows.len(), SettingsTabState::FONT_ROWS);
@@ -571,12 +564,6 @@ pub(crate) fn render_settings_view(
             "Servers Tab",
             cfg.servers_shortcut().display(),
             SettingsTabState::SC_SERVERS,
-        ),
-        (
-            SettingsShortcutTarget::Env,
-            "Env Editor Tab",
-            cfg.env_shortcut().display(),
-            SettingsTabState::SC_ENV,
         ),
     ];
 

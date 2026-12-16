@@ -54,7 +54,6 @@ pub fn top_reserved(cfg: &Config) -> usize {
 pub enum UtilButton {
     AgentsSidebar,
     Git,
-    Env,
     Commands,
     Servers,
     Docker,
@@ -68,7 +67,6 @@ impl UtilButton {
         match self {
             UtilButton::AgentsSidebar => None,
             UtilButton::Git => None,
-            UtilButton::Env => None,
             UtilButton::Commands => Some(icon::COMMANDS),
             UtilButton::Servers => Some(icon::SERVERS),
             UtilButton::Docker => Some(icon::DOCKER),
@@ -82,7 +80,6 @@ impl UtilButton {
         match self {
             UtilButton::AgentsSidebar => "Agents Sidebar",
             UtilButton::Git => "Git Projects",
-            UtilButton::Env => "Env Editor",
             UtilButton::Commands => "Commands",
             UtilButton::Servers => "Servers",
             UtilButton::Docker => "Docker",
@@ -181,9 +178,15 @@ pub struct TabBarHitZones {
     pub srv_rows: Vec<ServerRowHitZone>,
     pub srv_list_area: Option<Rect>,
     pub srv_page_rows: usize,
+    pub srv_refresh_btn: Option<Rect>,
     pub srv_connect_btn: Option<Rect>,
     pub srv_edit_btn: Option<Rect>,
     pub srv_delete_btn: Option<Rect>,
+    pub srv_subtab_projects_btn: Option<Rect>,
+    pub srv_subtab_commands_btn: Option<Rect>,
+    pub srv_stack_rows: Vec<ServerStackRowHitZone>,
+    pub srv_stack_area: Option<Rect>,
+    pub srv_stack_page_rows: usize,
     pub srv_cmd_add_btn: Option<Rect>,
     pub srv_cmd_rows: Vec<ServerCommandRowHitZone>,
     pub srv_cmd_area: Option<Rect>,
@@ -192,21 +195,17 @@ pub struct TabBarHitZones {
     pub srv_form_fields: Vec<(usize, Rect)>,
     pub srv_form_submit_btn: Option<Rect>,
     pub srv_form_cancel_btn: Option<Rect>,
-    pub env_btn: Option<Rect>,
-    pub env_add_file_btn: Option<Rect>,
-    pub env_file_rows: Vec<EnvFileRowHitZone>,
-    pub env_file_list_area: Option<Rect>,
-    pub env_file_page_rows: usize,
-    pub env_file_form_fields: Vec<(usize, Rect)>,
-    pub env_file_form_submit_btn: Option<Rect>,
-    pub env_file_form_cancel_btn: Option<Rect>,
-    pub env_add_var_btn: Option<Rect>,
-    pub env_save_btn: Option<Rect>,
-    pub env_reload_btn: Option<Rect>,
-    pub env_mask_btn: Option<Rect>,
-    pub env_var_rows: Vec<EnvVarRowHitZone>,
-    pub env_var_area: Option<Rect>,
-    pub env_var_page_rows: usize,
+    /// Embedded remote `.env` editor hit zones inside the Servers tab.
+    pub srv_env_back_btn: Option<Rect>,
+    pub srv_env_file_btns: Vec<(usize, Rect)>,
+    pub srv_env_add_var_btn: Option<Rect>,
+    pub srv_env_mask_btn: Option<Rect>,
+    pub srv_env_reload_btn: Option<Rect>,
+    pub srv_env_save_btn: Option<Rect>,
+    pub srv_env_apply_btn: Option<Rect>,
+    pub srv_env_var_rows: Vec<EnvVarRowHitZone>,
+    pub srv_env_var_area: Option<Rect>,
+    pub srv_env_var_page_rows: usize,
     pub settings_btn: Option<Rect>,
     pub settings_reset_all_btn: Option<Rect>,
     pub settings_font_btns: Vec<(SettingsFontTarget, Rect, Rect, Rect)>, // (target, row, minus, plus)
@@ -266,6 +265,21 @@ pub struct TabBarHitZones {
     pub agents_rows: Vec<(usize, Rect)>,
     pub agents_context_menu_rect: Option<Rect>,
     pub agents_context_menu_items: Vec<(AgentContextAction, bool, Rect)>,
+    pub md_body_area: Option<Rect>,
+    pub md_viewport_h: i32,
+    pub md_content_h: i32,
+    pub md_back_btn: Option<Rect>,
+    pub md_close_btn: Option<Rect>,
+    pub md_open_ext_btn: Option<Rect>,
+    pub md_reload_btn: Option<Rect>,
+    pub md_search_btn: Option<Rect>,
+    pub md_search_prev_btn: Option<Rect>,
+    pub md_search_next_btn: Option<Rect>,
+    pub md_search_close_btn: Option<Rect>,
+    pub md_doc_tabs: Vec<(usize, Rect, Rect)>,
+    pub md_copy_btns: Vec<(usize, Rect)>,
+    pub md_links: Vec<(String, Rect)>,
+    pub md_match_ys: Vec<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,12 +310,13 @@ pub struct ServerCommandRowHitZone {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct EnvFileRowHitZone {
-    pub index: usize,
-    pub id: u64,
+pub struct ServerStackRowHitZone {
+    pub stack_index: usize,
     pub row_rect: Rect,
-    pub edit_btn: Rect,
-    pub delete_btn: Rect,
+    pub env_btn: Option<Rect>,
+    pub up_btn: Option<Rect>,
+    pub logs_btn: Option<Rect>,
+    pub shell_btn: Option<Rect>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -362,9 +377,15 @@ impl TabBarHitZones {
             srv_rows: Vec::new(),
             srv_list_area: None,
             srv_page_rows: 6,
+            srv_refresh_btn: None,
             srv_connect_btn: None,
             srv_edit_btn: None,
             srv_delete_btn: None,
+            srv_subtab_projects_btn: None,
+            srv_subtab_commands_btn: None,
+            srv_stack_rows: Vec::new(),
+            srv_stack_area: None,
+            srv_stack_page_rows: 6,
             srv_cmd_add_btn: None,
             srv_cmd_rows: Vec::new(),
             srv_cmd_area: None,
@@ -372,21 +393,16 @@ impl TabBarHitZones {
             srv_form_fields: Vec::new(),
             srv_form_submit_btn: None,
             srv_form_cancel_btn: None,
-            env_btn: None,
-            env_add_file_btn: None,
-            env_file_rows: Vec::new(),
-            env_file_list_area: None,
-            env_file_page_rows: 8,
-            env_file_form_fields: Vec::new(),
-            env_file_form_submit_btn: None,
-            env_file_form_cancel_btn: None,
-            env_add_var_btn: None,
-            env_save_btn: None,
-            env_reload_btn: None,
-            env_mask_btn: None,
-            env_var_rows: Vec::new(),
-            env_var_area: None,
-            env_var_page_rows: 10,
+            srv_env_back_btn: None,
+            srv_env_file_btns: Vec::new(),
+            srv_env_add_var_btn: None,
+            srv_env_mask_btn: None,
+            srv_env_reload_btn: None,
+            srv_env_save_btn: None,
+            srv_env_apply_btn: None,
+            srv_env_var_rows: Vec::new(),
+            srv_env_var_area: None,
+            srv_env_var_page_rows: 10,
             settings_btn: None,
             settings_reset_all_btn: None,
             settings_font_btns: Vec::new(),
@@ -445,6 +461,21 @@ impl TabBarHitZones {
             agents_rows: Vec::new(),
             agents_context_menu_rect: None,
             agents_context_menu_items: Vec::new(),
+            md_body_area: None,
+            md_viewport_h: 400,
+            md_content_h: 0,
+            md_back_btn: None,
+            md_close_btn: None,
+            md_open_ext_btn: None,
+            md_reload_btn: None,
+            md_search_btn: None,
+            md_search_prev_btn: None,
+            md_search_next_btn: None,
+            md_search_close_btn: None,
+            md_doc_tabs: Vec::new(),
+            md_copy_btns: Vec::new(),
+            md_links: Vec::new(),
+            md_match_ys: Vec::new(),
         }
     }
 }
@@ -464,7 +495,6 @@ pub(crate) fn render_util_tooltip(
             format!("{}+B", if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" }),
         ),
         UtilButton::Git => (zones.git_btn, cfg.git_shortcut().display()),
-        UtilButton::Env => (zones.env_btn, cfg.env_shortcut().display()),
         UtilButton::Commands => (zones.commands_btn, cfg.commands_shortcut().display()),
         UtilButton::Servers => (zones.servers_btn, cfg.servers_shortcut().display()),
         UtilButton::Docker => (zones.docker_btn, cfg.docker_shortcut().display()),
@@ -508,7 +538,6 @@ pub(crate) fn render_tab_bar(
     monitor_active: bool,
     commands_active: bool,
     servers_active: bool,
-    env_active: bool,
     settings_active: bool,
     docker_active: bool,
     git_active: bool,
@@ -570,14 +599,6 @@ pub(crate) fn render_tab_bar(
             if git_dirty_count > 0 { theme.warning } else { theme.fg_muted },
             git_dirty_count,
         ),
-        (
-            UtilButton::Env,
-            env_active,
-            theme.warning,
-            theme.surface_alt,
-            theme.fg_muted,
-            0,
-        ),
     ];
     for (which, active, accent, fill, tint, count) in buttons {
         let x = next_right - UTIL_BTN_W;
@@ -604,8 +625,6 @@ pub(crate) fn render_tab_bar(
                 rect.y + rect.h / 2,
                 icon_color,
             );
-        } else if which == UtilButton::Env {
-            canvas.draw_env_icon(rect.x + rect.w / 2, rect.y + rect.h / 2, icon_color);
         } else {
             canvas.draw_git_branch_icon(rect.x + rect.w / 2, rect.y + rect.h / 2, icon_color);
         }
@@ -621,7 +640,6 @@ pub(crate) fn render_tab_bar(
             UtilButton::Commands => zones.commands_btn = Some(rect),
             UtilButton::Servers => zones.servers_btn = Some(rect),
             UtilButton::Git => zones.git_btn = Some(rect),
-            UtilButton::Env => zones.env_btn = Some(rect),
         }
         cmd_x = x;
         next_right = x - 6;
