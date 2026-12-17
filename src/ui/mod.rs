@@ -7,6 +7,7 @@ pub mod chrome;
 pub mod docker_view;
 pub mod font;
 pub mod key_encoding;
+pub mod panel_bridge;
 pub mod renderer;
 pub mod text_input;
 pub mod views;

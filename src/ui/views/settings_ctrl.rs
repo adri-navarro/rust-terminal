@@ -97,7 +97,8 @@ impl TerminalApp {
 
     pub(crate) fn set_font_preset(&mut self, path: &str) {
         match FontEngine::new(Some(path), self.cfg.font_size, self.cfg.line_height) {
-            Ok(new_font) => {
+            Ok(mut new_font) => {
+                new_font.set_scale(self.scale_factor as f32, self.cfg.line_height);
                 let label = self
                     .font_presets
                     .iter()
@@ -332,11 +333,12 @@ impl TerminalApp {
         self.cfg.shortcut_history = def.shortcut_history;
         self.cfg.shortcut_servers = def.shortcut_servers;
         self.theme = Theme::by_name(&self.cfg.theme);
-        if let Ok(new_font) = FontEngine::new(
+        if let Ok(mut new_font) = FontEngine::new(
             self.cfg.font_path.as_deref(),
             self.cfg.font_size,
             self.cfg.line_height,
         ) {
+            new_font.set_scale(self.scale_factor as f32, self.cfg.line_height);
             self.font = new_font;
         } else {
             self.font.set_size(self.cfg.font_size, self.cfg.line_height);

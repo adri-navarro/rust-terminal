@@ -1,8 +1,8 @@
 //! Window lifecycle, `winit` event loop, and view routing.
 
 use crate::agents::{
-    AgentEntry, AgentSource, ApprovalEvent, ApprovalServer, PendingApproval, TabProbeInput,
-    scan_agents, shorten_cwd, stop_agent_pid,
+    AgentEntry, AgentSource, ApprovalDecision, ApprovalEvent, ApprovalServer, PendingApproval,
+    TabProbeInput, scan_agents, shorten_cwd, stop_agent_pid,
 };
 use crate::commands::{CommandEvent, expand_directory};
 use crate::config::{Config, Theme};
@@ -20,6 +20,8 @@ use crate::ui::chrome::agents_sidebar::{
 use crate::ui::docker_view::{DockerFocus, DockerFormView, DockerViewState};
 use crate::ui::font::{FontEngine, FontPreset, available_font_presets};
 use crate::ui::key_encoding::{encode_mouse_wheel, matches_configured_shortcut};
+use crate::panel::{PanelServerHandle, PanelService};
+use crate::ui::panel_bridge::GuiPanelBridge;
 use crate::ui::renderer::{
     CommandFormField, CommandFormView, CommandsViewState, GitDirsFormView, GitViewState,
     HistoryPaletteView, HoveredLinkView, MarkdownViewState, MonitorViewState, STATUS_BAR_H,
@@ -96,6 +98,14 @@ pub enum UserEvent {
         path: String,
         result: Result<(), String>,
     },
+    PanelResolveApproval {
+        id: String,
+        decision: ApprovalDecision,
+    },
+    PanelRunInTerminal {
+        command: String,
+        directory: Option<String>,
+    },
 }
 
 
@@ -119,6 +129,12 @@ pub(crate) struct TerminalApp {
 
     pub(crate) window: Option<Rc<Window>>,
     pub(crate) surface: Option<Surface<Rc<Window>, Rc<Window>>>,
+    /// Current display HiDPI scale factor (e.g. `2.0` on macOS Retina).
+    pub(crate) scale_factor: f64,
+    /// Physical framebuffer dimensions passed to `softbuffer`.
+    pub(crate) phys_w: usize,
+    pub(crate) phys_h: usize,
+    /// Logical window dimensions used by layout, hit-testing, and terminal grid sizing.
     pub(crate) win_w: usize,
     pub(crate) win_h: usize,
 
@@ -148,6 +164,10 @@ pub(crate) struct TerminalApp {
     pub(crate) markdown: MarkdownViewerState,
     pub(crate) agents_sidebar: AgentsSidebarState,
     pub(crate) approval_server: Option<ApprovalServer>,
+    pub(crate) panel_bridge: Arc<GuiPanelBridge>,
+    pub(crate) panel_service: Option<Arc<PanelService>>,
+    pub(crate) panel_server: Option<PanelServerHandle>,
+    pub(crate) panel_error: Option<String>,
     pub(crate) resizing_agents_sidebar: bool,
     pub(crate) hovered_agents_resize: bool,
     pub(crate) toast: Option<(String, Instant)>,
@@ -205,7 +225,9 @@ impl TerminalApp {
             }
         });
 
-        Ok(Self {
+        let panel_bridge = GuiPanelBridge::new(proxy.clone());
+
+        let mut app = Self {
             proxy,
             cfg,
             theme,
@@ -215,6 +237,9 @@ impl TerminalApp {
             clipboard,
             window: None,
             surface: None,
+            scale_factor: 1.0,
+            phys_w: 1120,
+            phys_h: 700,
             win_w: 1120,
             win_h: 700,
             tabs: Vec::new(),
@@ -241,6 +266,10 @@ impl TerminalApp {
             markdown: MarkdownViewerState::new(),
             agents_sidebar: AgentsSidebarState::new(),
             approval_server,
+            panel_bridge,
+            panel_service: None,
+            panel_server: None,
+            panel_error: None,
             resizing_agents_sidebar: false,
             hovered_agents_resize: false,
             toast: None,
@@ -259,7 +288,9 @@ impl TerminalApp {
             last_input: Instant::now(),
             last_window_title: "itsadri-terminal".to_string(),
             pty_wake_pending: Arc::new(AtomicBool::new(false)),
-        })
+        };
+        app.sync_panel_server();
+        Ok(app)
     }
 
     pub(crate) fn grid_dims(&self) -> (usize, usize) {
@@ -776,14 +807,16 @@ impl TerminalApp {
     pub(crate) fn reload_config(&mut self) {
         self.cfg = Config::load();
         self.theme = Theme::by_name(&self.cfg.theme);
-        if let Ok(new_font) = FontEngine::new(
+        if let Ok(mut new_font) = FontEngine::new(
             self.cfg.font_path.as_deref(),
             self.cfg.font_size,
             self.cfg.line_height,
         ) {
+            new_font.set_scale(self.scale_factor as f32, self.cfg.line_height);
             self.font = new_font;
         }
         self.resize_all_tabs();
+        self.sync_panel_server();
         self.show_toast("Reloaded config.toml");
     }
 
@@ -984,6 +1017,7 @@ impl TerminalApp {
                 }
             })
             .collect();
+        self.panel_bridge.set_tab_probes(probes.clone());
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let entries = scan_agents(&probes);
@@ -1151,7 +1185,7 @@ impl TerminalApp {
         let Some(ref mut surface) = self.surface else {
             return;
         };
-        if self.win_w == 0 || self.win_h == 0 || self.tabs.is_empty() {
+        if self.win_w == 0 || self.win_h == 0 || self.phys_w == 0 || self.phys_h == 0 || self.tabs.is_empty() {
             return;
         }
 
@@ -1342,6 +1376,9 @@ impl TerminalApp {
                 error: self.settings.error.as_deref(),
                 scroll: self.settings.scroll,
                 font_presets: &self.font_presets,
+                panel_running: self.panel_server.is_some(),
+                panel_url: self.panel_server.as_ref().map(|h| h.pairing_payload().url),
+                panel_error: self.panel_error.as_deref(),
             })
         } else {
             None
@@ -1519,8 +1556,11 @@ impl TerminalApp {
             );
             self.hit_zones = render_frame(
                 &mut buffer,
+                self.phys_w,
+                self.phys_h,
                 self.win_w,
                 self.win_h,
+                self.scale_factor as f32,
                 &self.cfg,
                 &self.theme,
                 &mut self.font,
@@ -1563,11 +1603,11 @@ impl TerminalApp {
 #[cfg(target_os = "macos")]
 impl TerminalApp {
     /// Logical width reserved at the tab bar's left edge for the native traffic lights
-    const TRAFFIC_LIGHTS_INSET: f64 = 78.0;
+    const TRAFFIC_LIGHTS_INSET: usize = 78;
     /// Logical height of the title bar strip kept free when the tab bar is hidden
-    const TITLEBAR_STRIP: f64 = 28.0;
+    const TITLEBAR_STRIP: usize = 28;
 
-    /// Recompute the physical-pixel title bar insets; the traffic lights are hidden in fullscreen
+    /// Recompute the logical-pixel title bar insets; the traffic lights are hidden in fullscreen
     fn refresh_mac_chrome(&self) -> bool {
         use crate::ui::renderer;
 
@@ -1577,11 +1617,7 @@ impl TerminalApp {
         let (inset, strip) = if window.fullscreen().is_some() {
             (0, 0)
         } else {
-            let scale = window.scale_factor();
-            (
-                (Self::TRAFFIC_LIGHTS_INSET * scale).round() as usize,
-                (Self::TITLEBAR_STRIP * scale).round() as usize,
-            )
+            (Self::TRAFFIC_LIGHTS_INSET, Self::TITLEBAR_STRIP)
         };
         let changed = renderer::tab_bar_left_inset() != inset || renderer::mac_titlebar_strip() != strip;
         renderer::set_mac_chrome(inset, strip);
@@ -1626,16 +1662,21 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 .create_window(attrs)
                 .expect("failed to create window"),
         );
+        let scale = window.scale_factor().clamp(0.5, 4.0);
+        self.scale_factor = scale;
+        self.font.set_scale(scale as f32, self.cfg.line_height);
         let size = window.inner_size();
-        self.win_w = size.width.max(1) as usize;
-        self.win_h = size.height.max(1) as usize;
+        self.phys_w = size.width.max(1) as usize;
+        self.phys_h = size.height.max(1) as usize;
+        self.win_w = (self.phys_w as f64 / scale).round().max(1.0) as usize;
+        self.win_h = (self.phys_h as f64 / scale).round().max(1.0) as usize;
 
         let context = Context::new(window.clone()).expect("failed to create softbuffer context");
         let mut surface =
             Surface::new(&context, window.clone()).expect("failed to create softbuffer surface");
         if let (Some(w), Some(h)) = (
-            NonZeroU32::new(self.win_w as u32),
-            NonZeroU32::new(self.win_h as u32),
+            NonZeroU32::new(self.phys_w as u32),
+            NonZeroU32::new(self.phys_h as u32),
         ) {
             let _ = surface.resize(w, h);
         }
@@ -1838,10 +1879,12 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 self.request_redraw();
             }
             UserEvent::ApprovalRequested(req) => {
+                self.notify_panel_approval_requested(&req);
                 self.agents_sidebar.push_approval(req);
                 self.request_redraw();
             }
             UserEvent::ApprovalDismissed(id) => {
+                self.notify_panel_approval_dismissed(&id);
                 self.agents_sidebar.dismiss_approval(&id);
                 self.request_redraw();
             }
@@ -1853,6 +1896,12 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             }
             UserEvent::ServerEnvSaved { server_id, path, result } => {
                 self.on_server_env_saved(server_id, path, result);
+            }
+            UserEvent::PanelResolveApproval { id, decision } => {
+                self.resolve_approval_from_panel(id, decision);
+            }
+            UserEvent::PanelRunInTerminal { command, directory } => {
+                self.run_panel_command_in_tab(&command, directory.as_deref());
             }
         }
     }
@@ -1983,14 +2032,23 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 self.request_redraw();
             }
             WindowEvent::Resized(new_size) => {
-                let w = new_size.width.max(1) as usize;
-                let h = new_size.height.max(1) as usize;
-                self.win_w = w;
-                self.win_h = h;
+                let pw = new_size.width.max(1) as usize;
+                let ph = new_size.height.max(1) as usize;
+                if let Some(ref win) = self.window {
+                    let new_scale = win.scale_factor().clamp(0.5, 4.0);
+                    if (new_scale - self.scale_factor).abs() > 1e-4 {
+                        self.scale_factor = new_scale;
+                        self.font.set_scale(new_scale as f32, self.cfg.line_height);
+                    }
+                }
+                self.phys_w = pw;
+                self.phys_h = ph;
+                self.win_w = (pw as f64 / self.scale_factor).round().max(1.0) as usize;
+                self.win_h = (ph as f64 / self.scale_factor).round().max(1.0) as usize;
                 #[cfg(target_os = "macos")]
                 self.refresh_mac_chrome();
                 if let Some(ref mut surface) = self.surface {
-                    if let (Some(nw), Some(nh)) = (NonZeroU32::new(w as u32), NonZeroU32::new(h as u32))
+                    if let (Some(nw), Some(nh)) = (NonZeroU32::new(pw as u32), NonZeroU32::new(ph as u32))
                     {
                         let _ = surface.resize(nw, nh);
                     }
@@ -1998,9 +2056,28 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 self.resize_all_tabs();
                 self.request_redraw();
             }
-            #[cfg(target_os = "macos")]
-            WindowEvent::ScaleFactorChanged { .. } => {
-                // The following Resized event relays out; just refresh the insets here
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let new_scale = scale_factor.clamp(0.5, 4.0);
+                if (new_scale - self.scale_factor).abs() > 1e-4 {
+                    self.scale_factor = new_scale;
+                    self.font.set_scale(new_scale as f32, self.cfg.line_height);
+                    if let Some(ref win) = self.window {
+                        let size = win.inner_size();
+                        self.phys_w = size.width.max(1) as usize;
+                        self.phys_h = size.height.max(1) as usize;
+                        if let Some(ref mut surface) = self.surface {
+                            if let (Some(nw), Some(nh)) = (
+                                NonZeroU32::new(self.phys_w as u32),
+                                NonZeroU32::new(self.phys_h as u32),
+                            ) {
+                                let _ = surface.resize(nw, nh);
+                            }
+                        }
+                    }
+                    self.win_w = (self.phys_w as f64 / self.scale_factor).round().max(1.0) as usize;
+                    self.win_h = (self.phys_h as f64 / self.scale_factor).round().max(1.0) as usize;
+                }
+                #[cfg(target_os = "macos")]
                 self.refresh_mac_chrome();
                 self.resize_all_tabs();
                 self.request_redraw();
@@ -2066,7 +2143,9 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos = (position.x, position.y);
+                let lx = position.x / self.scale_factor;
+                let ly = position.y / self.scale_factor;
+                self.cursor_pos = (lx, ly);
                 if let Some(ref mut menu) = self.agents_sidebar.context_menu {
                     let hovered = self
                         .hit_zones
@@ -2074,7 +2153,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         .iter()
                         .enumerate()
                         .find_map(|(i, (_, enabled, r))| {
-                            (*enabled && r.contains(position.x, position.y)).then_some(i)
+                            (*enabled && r.contains(lx, ly)).then_some(i)
                         });
                     if hovered != menu.hovered_item {
                         menu.hovered_item = hovered;
@@ -2090,7 +2169,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     return;
                 }
                 if self.resizing_agents_sidebar {
-                    let desired = position.x.round().max(0.0) as usize;
+                    let desired = lx.round().max(0.0) as usize;
                     let clamped = clamp_sidebar_width(desired, self.win_w);
                     if clamped != self.cfg.agents_sidebar_width {
                         self.cfg.agents_sidebar_width = clamped;
@@ -2109,14 +2188,14 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     || self.git.open
                     || self.markdown.open;
                 if self.markdown.open {
-                    self.handle_markdown_hover(position.x, position.y);
+                    self.handle_markdown_hover(lx, ly);
                 }
                 let over_agents_resize = self.cfg.show_agents_sidebar
                     && !overlay_open
                     && self
                         .hit_zones
                         .agents_sidebar_resize_handle
-                        .is_some_and(|r| r.contains(position.x, position.y));
+                        .is_some_and(|r| r.contains(lx, ly));
                 if over_agents_resize != self.hovered_agents_resize {
                     self.hovered_agents_resize = over_agents_resize;
                     if let Some(ref win) = self.window {
@@ -2131,21 +2210,21 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                     self.request_redraw();
                 }
                 if let Some((drag_idx, start_x, mut moved)) = self.dragging_tab {
-                    if !moved && (position.x - start_x).abs() > 8.0 {
+                    if !moved && (lx - start_x).abs() > 8.0 {
                         moved = true;
                     }
                     if moved {
                         let mut swap_target = None;
                         if drag_idx > 0 {
                             if let Some(&(_, left_r, _)) = self.hit_zones.tabs.get(drag_idx - 1) {
-                                if position.x < (left_r.x + left_r.w / 2) as f64 {
+                                if lx < (left_r.x + left_r.w / 2) as f64 {
                                     swap_target = Some(drag_idx - 1);
                                 }
                             }
                         }
                         if swap_target.is_none() && drag_idx + 1 < self.tabs.len() {
                             if let Some(&(_, right_r, _)) = self.hit_zones.tabs.get(drag_idx + 1) {
-                                if position.x > (right_r.x + right_r.w / 2) as f64 {
+                                if lx > (right_r.x + right_r.w / 2) as f64 {
                                     swap_target = Some(drag_idx + 1);
                                 }
                             }
@@ -2153,7 +2232,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         if let Some(target) = swap_target {
                             self.tabs.swap(drag_idx, target);
                             self.active_tab = target;
-                            self.dragging_tab = Some((target, position.x, true));
+                            self.dragging_tab = Some((target, lx, true));
                             self.request_redraw();
                         } else {
                             self.dragging_tab = Some((drag_idx, start_x, moved));
@@ -2162,14 +2241,14 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                         self.dragging_tab = Some((drag_idx, start_x, moved));
                     }
                 }
-                let hovered = self.util_button_at(position.x, position.y);
+                let hovered = self.util_button_at(lx, ly);
                 if hovered != self.hovered_util {
                     self.hovered_util = hovered;
                     self.request_redraw();
                 }
                 self.update_hovered_link();
                 if self.selecting && !self.palette.open {
-                    if let Some(cell) = self.pixel_to_cell(position.x, position.y) {
+                    if let Some(cell) = self.pixel_to_cell(lx, ly) {
                         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
                             if let Some((start, _)) = tab.selection {
                                 tab.selection = Some((start, cell));
@@ -2428,6 +2507,36 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                     self.settings.recording_shortcut = Some(target);
                                     self.settings.error = None;
                                     self.request_redraw();
+                                    return;
+                                }
+                            }
+                            if let Some(r) = self.hit_zones.settings_panel_toggle_btn {
+                                if r.contains(px, py) {
+                                    self.toggle_panel_server();
+                                    return;
+                                }
+                            }
+                            if let Some(r) = self.hit_zones.settings_panel_copy_url_btn {
+                                if r.contains(px, py) {
+                                    self.copy_panel_url();
+                                    return;
+                                }
+                            }
+                            if let Some(r) = self.hit_zones.settings_panel_copy_token_btn {
+                                if r.contains(px, py) {
+                                    self.copy_panel_token();
+                                    return;
+                                }
+                            }
+                            if let Some(r) = self.hit_zones.settings_panel_copy_pairing_btn {
+                                if r.contains(px, py) {
+                                    self.copy_panel_pairing_json();
+                                    return;
+                                }
+                            }
+                            if let Some(r) = self.hit_zones.settings_panel_regen_btn {
+                                if r.contains(px, py) {
+                                    self.regenerate_panel_token();
                                     return;
                                 }
                             }
@@ -2781,6 +2890,7 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                                         })
                                         .unwrap_or_else(|| id.clone());
                                     self.agents_sidebar.dismiss_approval(&id);
+                                    self.notify_panel_approval_dismissed(&id);
                                     if let Some(ref srv) = self.approval_server {
                                         srv.resolve(&id, decision);
                                     }
@@ -3046,6 +3156,15 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                let delta = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => MouseScrollDelta::LineDelta(x, y),
+                    MouseScrollDelta::PixelDelta(p) => MouseScrollDelta::PixelDelta(
+                        winit::dpi::PhysicalPosition::new(
+                            p.x / self.scale_factor,
+                            p.y / self.scale_factor,
+                        ),
+                    ),
+                };
                 if self.agents_sidebar.context_menu.take().is_some() {
                     self.request_redraw();
                 }

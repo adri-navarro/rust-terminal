@@ -439,6 +439,28 @@ pub const DEFAULT_SHORTCUT_GIT: &str = "Ctrl+G";
 pub const DEFAULT_SERVERS_FONT_SIZE: f32 = DEFAULT_COMMANDS_FONT_SIZE;
 pub const DEFAULT_SHORTCUT_SERVERS: &str = "Ctrl+Shift+O";
 pub const DEFAULT_AGENTS_SIDEBAR_WIDTH: usize = 264;
+pub const DEFAULT_PANEL_BIND: &str = "0.0.0.0";
+pub const DEFAULT_PANEL_PORT: u16 = 7842;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelConfig {
+    pub enabled: bool,
+    pub bind: String,
+    pub port: u16,
+    pub token: String,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: DEFAULT_PANEL_BIND.to_string(),
+            port: DEFAULT_PANEL_PORT,
+            token: String::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -474,6 +496,7 @@ pub struct Config {
     pub shell: Option<String>, // None = built-in Rust shell (--shell)
     pub window_width: u32,
     pub window_height: u32,
+    pub panel: PanelConfig,
 }
 
 impl Default for Config {
@@ -510,6 +533,7 @@ impl Default for Config {
             shell: None,
             window_width: 1120,
             window_height: 700,
+            panel: PanelConfig::default(),
         }
     }
 }

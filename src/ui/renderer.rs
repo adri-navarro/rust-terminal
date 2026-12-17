@@ -65,6 +65,9 @@ pub struct SettingsViewState<'a> {
     pub error: Option<&'a str>,
     pub scroll: usize,
     pub font_presets: &'a [FontPreset],
+    pub panel_running: bool,
+    pub panel_url: Option<String>,
+    pub panel_error: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,8 +292,11 @@ pub fn viewport_bounds(width: usize, height: usize, cfg: &Config) -> (usize, usi
 #[allow(clippy::too_many_arguments)]
 pub fn render_frame(
     buf: &mut [u32],
+    phys_w: usize,
+    phys_h: usize,
     width: usize,
     height: usize,
+    scale: f32,
     cfg: &Config,
     theme: &Theme,
     font: &mut FontEngine,
@@ -324,7 +330,7 @@ pub fn render_frame(
     toast: Option<&str>,
     hovered_util: Option<UtilButton>,
 ) -> TabBarHitZones {
-    let mut canvas = Canvas::new(buf, width, height);
+    let mut canvas = Canvas::new_scaled(buf, phys_w, phys_h, scale);
     canvas.clear(theme.bg);
 
     let mut hit_zones = if cfg.show_tab_bar {

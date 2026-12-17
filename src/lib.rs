@@ -7,6 +7,7 @@ pub mod git;
 pub mod history;
 pub mod markdown;
 pub mod monitor;
+pub mod panel;
 pub mod servers;
 pub mod shell;
 pub mod telemetry;

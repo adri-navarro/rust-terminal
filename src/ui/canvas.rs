@@ -24,11 +24,45 @@ pub struct Canvas<'a> {
     buf: &'a mut [u32],
     w: usize,
     h: usize,
+    scale: f32,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(buf: &'a mut [u32], w: usize, h: usize) -> Self {
-        Self { buf, w, h }
+        Self::new_scaled(buf, w, h, 1.0)
+    }
+
+    pub fn new_scaled(buf: &'a mut [u32], phys_w: usize, phys_h: usize, scale: f32) -> Self {
+        let safe_h = if phys_w > 0 {
+            phys_h.min(buf.len() / phys_w)
+        } else {
+            0
+        };
+        Self {
+            buf,
+            w: phys_w,
+            h: safe_h,
+            scale: scale.clamp(0.5, 4.0),
+        }
+    }
+
+    #[inline]
+    fn s(&self, v: i32) -> i32 {
+        (v as f32 * self.scale).round() as i32
+    }
+
+    #[inline]
+    fn sf(&self, v: f32) -> f32 {
+        v * self.scale
+    }
+
+    #[inline]
+    fn rect_to_phys(&self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let px0 = self.s(x);
+        let py0 = self.s(y);
+        let px1 = self.s(x + w).max(px0 + 1);
+        let py1 = self.s(y + h).max(py0 + 1);
+        (px0, py0, px1, py1)
     }
 
     pub fn clear(&mut self, color: Rgb) {
@@ -54,18 +88,14 @@ impl<'a> Canvas<'a> {
         self.buf[idx] = bg.blend(color, alpha).to_u32();
     }
 
-    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb) {
-        self.fill_rect_alpha(x, y, w, h, color, 255);
-    }
-
-    pub fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb, alpha: u8) {
-        if w <= 0 || h <= 0 || alpha == 0 {
+    fn fill_rect_phys(&mut self, px0: i32, py0: i32, px1: i32, py1: i32, color: Rgb, alpha: u8) {
+        if px1 <= px0 || py1 <= py0 || alpha == 0 {
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x + w).min(self.w as i32).max(0) as usize;
-        let y1 = (y + h).min(self.h as i32).max(0) as usize;
+        let x0 = px0.max(0) as usize;
+        let y0 = py0.max(0) as usize;
+        let x1 = px1.min(self.w as i32).max(0) as usize;
+        let y1 = py1.min(self.h as i32).max(0) as usize;
         if x0 >= x1 || y0 >= y1 {
             return;
         }
@@ -91,6 +121,18 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb) {
+        self.fill_rect_alpha(x, y, w, h, color, 255);
+    }
+
+    pub fn fill_rect_alpha(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb, alpha: u8) {
+        if w <= 0 || h <= 0 || alpha == 0 {
+            return;
+        }
+        let (px0, py0, px1, py1) = self.rect_to_phys(x, y, w, h);
+        self.fill_rect_phys(px0, py0, px1, py1, color, alpha);
+    }
+
     pub fn fill_rounded_rect(
         &mut self,
         x: i32,
@@ -104,16 +146,19 @@ impl<'a> Canvas<'a> {
         if w <= 0 || h <= 0 || alpha == 0 {
             return;
         }
-        let r = radius.min(w / 2).min(h / 2).max(0);
+        let (px, py, px1, py1) = self.rect_to_phys(x, y, w, h);
+        let pw = px1 - px;
+        let ph = py1 - py;
+        let r = self.s(radius).min(pw / 2).min(ph / 2).max(0);
         if r == 0 {
-            self.fill_rect_alpha(x, y, w, h, color, alpha);
+            self.fill_rect_phys(px, py, px1, py1, color, alpha);
             return;
         }
 
         // Fast middle body
-        self.fill_rect_alpha(x, y + r, w, h - 2 * r, color, alpha);
-        self.fill_rect_alpha(x + r, y, w - 2 * r, r, color, alpha);
-        self.fill_rect_alpha(x + r, y + h - r, w - 2 * r, r, color, alpha);
+        self.fill_rect_phys(px, py + r, px1, py1 - r, color, alpha);
+        self.fill_rect_phys(px + r, py, px1 - r, py + r, color, alpha);
+        self.fill_rect_phys(px + r, py1 - r, px1 - r, py1, color, alpha);
 
         // Anti-aliased 4 corners
         let rf = r as f32;
@@ -128,13 +173,13 @@ impl<'a> Canvas<'a> {
                 }
                 let a = ((alpha as f32) * cov).round() as u8;
                 // Top-left
-                self.blend_pixel(x + dx, y + dy, color, a);
+                self.blend_pixel(px + dx, py + dy, color, a);
                 // Top-right
-                self.blend_pixel(x + w - 1 - dx, y + dy, color, a);
+                self.blend_pixel(px + pw - 1 - dx, py + dy, color, a);
                 // Bottom-left
-                self.blend_pixel(x + dx, y + h - 1 - dy, color, a);
+                self.blend_pixel(px + dx, py + ph - 1 - dy, color, a);
                 // Bottom-right
-                self.blend_pixel(x + w - 1 - dx, y + h - 1 - dy, color, a);
+                self.blend_pixel(px + pw - 1 - dx, py + ph - 1 - dy, color, a);
             }
         }
     }
@@ -152,29 +197,35 @@ impl<'a> Canvas<'a> {
         if w <= 2 || h <= 2 || alpha == 0 {
             return;
         }
-        let r = radius.min(w / 2).min(h / 2).max(0);
+        let (px, py, px1, py1) = self.rect_to_phys(x, y, w, h);
+        let pw = px1 - px;
+        let ph = py1 - py;
+        let stroke = self.scale.round().max(1.0) as i32;
+        let r = self.s(radius).min(pw / 2).min(ph / 2).max(0);
         // Straight edges
-        self.fill_rect_alpha(x + r, y, w - 2 * r, 1, color, alpha);
-        self.fill_rect_alpha(x + r, y + h - 1, w - 2 * r, 1, color, alpha);
-        self.fill_rect_alpha(x, y + r, 1, h - 2 * r, color, alpha);
-        self.fill_rect_alpha(x + w - 1, y + r, 1, h - 2 * r, color, alpha);
+        self.fill_rect_phys(px + r, py, px1 - r, py + stroke, color, alpha);
+        self.fill_rect_phys(px + r, py1 - stroke, px1 - r, py1, color, alpha);
+        self.fill_rect_phys(px, py + r, px + stroke, py1 - r, color, alpha);
+        self.fill_rect_phys(px1 - stroke, py + r, px1, py1 - r, color, alpha);
 
         // Corner arcs
         let rf = r as f32;
+        let half_s = stroke as f32 * 0.5;
+        let mid_r = rf - half_s;
         for dy in 0..r {
             for dx in 0..r {
                 let cx = rf - dx as f32 - 0.5;
                 let cy = rf - dy as f32 - 0.5;
                 let dist = (cx * cx + cy * cy).sqrt();
-                let ring = (1.0 - (dist - (rf - 0.5)).abs()).clamp(0.0, 1.0);
+                let ring = (half_s + 0.5 - (dist - mid_r).abs()).clamp(0.0, 1.0);
                 if ring <= 0.05 {
                     continue;
                 }
                 let a = ((alpha as f32) * ring).round() as u8;
-                self.blend_pixel(x + dx, y + dy, color, a);
-                self.blend_pixel(x + w - 1 - dx, y + dy, color, a);
-                self.blend_pixel(x + dx, y + h - 1 - dy, color, a);
-                self.blend_pixel(x + w - 1 - dx, y + h - 1 - dy, color, a);
+                self.blend_pixel(px + dx, py + dy, color, a);
+                self.blend_pixel(px + pw - 1 - dx, py + dy, color, a);
+                self.blend_pixel(px + dx, py + ph - 1 - dy, color, a);
+                self.blend_pixel(px + pw - 1 - dx, py + ph - 1 - dy, color, a);
             }
         }
     }
@@ -209,24 +260,27 @@ impl<'a> Canvas<'a> {
         color: Rgb,
         wide: bool,
     ) {
-        if let Some(bmp) = font.builtin_glyph(ch) {
-            let (w, h) = (font.cell_w, font.cell_h);
-            for row in 0..h {
-                let y = py + row as i32;
+        let (phys_x0, phys_y0, phys_x1, phys_y1) =
+            self.rect_to_phys(px, py, font.cell_w as i32, font.cell_h as i32);
+        let phys_w = (phys_x1 - phys_x0).max(1) as usize;
+        let phys_h = (phys_y1 - phys_y0).max(1) as usize;
+        if let Some(bmp) = font.builtin_glyph_sized(ch, phys_w, phys_h) {
+            for row in 0..phys_h {
+                let y = phys_y0 + row as i32;
                 if y < 0 || y >= self.h as i32 {
                     continue;
                 }
-                for col in 0..w {
-                    let cov = bmp[row * w + col];
+                for col in 0..phys_w {
+                    let cov = bmp[row * phys_w + col];
                     if cov != 0 {
-                        self.blend_pixel(px + col as i32, y, color, cov);
+                        self.blend_pixel(phys_x0 + col as i32, y, color, cov);
                     }
                 }
             }
             return;
         }
         let size = font.size;
-        self.draw_char_cells(font, ch, style, size, px, py + baseline, color, wide);
+        self.draw_char_cells(font, ch, style, size, px as f32, (py + baseline) as f32, color, wide);
     }
 
     pub fn draw_char(
@@ -239,7 +293,8 @@ impl<'a> Canvas<'a> {
         baseline_y: i32,
         color: Rgb,
     ) -> i32 {
-        self.draw_char_cells(font, ch, style, px_size, x, baseline_y, color, false)
+        self.draw_char_cells(font, ch, style, px_size, x as f32, baseline_y as f32, color, false)
+            .round() as i32
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -249,21 +304,22 @@ impl<'a> Canvas<'a> {
         ch: char,
         style: FontStyle,
         px_size: f32,
-        x: i32,
-        baseline_y: i32,
+        x: f32,
+        baseline_y: f32,
         color: Rgb,
         wide: bool,
-    ) -> i32 {
+    ) -> f32 {
+        let phys_size = self.sf(px_size);
         if ch == ' ' || ch == '\0' {
-            let g = font.rasterize(' ', style, px_size);
-            return g.metrics.advance_width.round() as i32;
+            let g = font.rasterize(' ', style, phys_size);
+            return g.metrics.advance_width / self.scale;
         }
-        let glyph = font.rasterize_in_cells(ch, style, px_size, wide);
-        let gx = x + glyph.metrics.xmin;
-        let gy = baseline_y - glyph.metrics.height as i32 - glyph.metrics.ymin;
+        let glyph = font.rasterize_in_cells(ch, style, phys_size, wide);
+        let gx = self.sf(x).round() as i32 + glyph.metrics.xmin;
+        let gy = self.sf(baseline_y).round() as i32 - glyph.metrics.height as i32 - glyph.metrics.ymin;
         let gw = glyph.metrics.width;
         let gh = glyph.metrics.height;
-        let adv = glyph.metrics.advance_width.round() as i32;
+        let adv = glyph.metrics.advance_width / self.scale;
 
         // Avoid borrow issue by indexing glyph.bitmap directly
         for row in 0..gh {
@@ -289,10 +345,10 @@ impl<'a> Canvas<'a> {
 
     /// Draws an icon glyph centred on `(cx, cy)`, using the glyph bitmap's own bounds.
     pub fn draw_icon(&mut self, font: &mut FontEngine, ch: char, px_size: f32, cx: i32, cy: i32, color: Rgb) {
-        let glyph = font.rasterize_icon(ch, px_size);
+        let glyph = font.rasterize_icon(ch, self.sf(px_size));
         let (gw, gh) = (glyph.metrics.width, glyph.metrics.height);
-        let x0 = cx - gw as i32 / 2;
-        let y0 = cy - gh as i32 / 2;
+        let x0 = self.s(cx) - gw as i32 / 2;
+        let y0 = self.s(cy) - gh as i32 / 2;
         for row in 0..gh {
             let py = y0 + row as i32;
             if py < 0 || py >= self.h as i32 {
@@ -311,22 +367,6 @@ impl<'a> Canvas<'a> {
 
     /// Draws a crisp Lucide-style Git Branch icon centred on `(cx, cy)`.
     pub fn draw_git_branch_icon(&mut self, cx: i32, cy: i32, color: Rgb) {
-        let draw_ring = |canvas: &mut Self, rx: f32, ry: f32, r: f32| {
-            let min_x = (rx - r - 2.0).floor() as i32;
-            let max_x = (rx + r + 2.0).ceil() as i32;
-            let min_y = (ry - r - 2.0).floor() as i32;
-            let max_y = (ry + r + 2.0).ceil() as i32;
-            for py in min_y..=max_y {
-                for px in min_x..=max_x {
-                    let d = ((px as f32 - rx).hypot(py as f32 - ry) - r).abs();
-                    if d < 1.35 {
-                        let cov = ((1.35 - d) / 1.35).clamp(0.0, 1.0);
-                        canvas.blend_pixel(px, py, color, (cov * 255.0) as u8);
-                    }
-                }
-            }
-        };
-
         let left_x = cx - 4;
         let right_x = cx + 4;
         let top_y = cy - 5;
@@ -336,56 +376,34 @@ impl<'a> Canvas<'a> {
         self.fill_rect(left_x - 1, top_y + 2, 2, (bot_y - top_y) - 4, color);
 
         // Smooth branch curve from top-right node down to left stem
-        for i in 0..=16 {
-            let t = i as f32 / 16.0;
+        let p0x = right_x as f32;
+        let p0y = (top_y + 2) as f32;
+        let p1x = right_x as f32;
+        let p1y = (bot_y - 2) as f32;
+        let p2x = (left_x + 1) as f32;
+        let p2y = (bot_y - 2) as f32;
+        let mut prev_x = p0x;
+        let mut prev_y = p0y;
+        for i in 1..=12 {
+            let t = i as f32 / 12.0;
             let inv = 1.0 - t;
-            // Quadratic Bezier: P0=(right_x, top_y+2.5), P1=(right_x, bot_y-2), P2=(left_x+0.5, bot_y-2)
-            let p0x = right_x as f32;
-            let p0y = (top_y + 2) as f32;
-            let p1x = right_x as f32;
-            let p1y = (bot_y - 2) as f32;
-            let p2x = (left_x + 1) as f32;
-            let p2y = (bot_y - 2) as f32;
             let bx = inv * inv * p0x + 2.0 * inv * t * p1x + t * t * p2x;
             let by = inv * inv * p0y + 2.0 * inv * t * p1y + t * t * p2y;
-            for oy in -1..=1 {
-                for ox in -1..=1 {
-                    let px = bx.round() as i32 + ox;
-                    let py = by.round() as i32 + oy;
-                    let d = (px as f32 - bx).hypot(py as f32 - by);
-                    if d < 1.15 {
-                        let cov = ((1.15 - d) / 1.15).clamp(0.0, 1.0);
-                        self.blend_pixel(px, py, color, (cov * 235.0) as u8);
-                    }
-                }
-            }
+            self.draw_aa_segment(prev_x, prev_y, bx, by, 0.72, color);
+            prev_x = bx;
+            prev_y = by;
         }
 
         // Three branch nodes
-        draw_ring(self, left_x as f32, top_y as f32, 2.3);
-        draw_ring(self, left_x as f32, bot_y as f32, 2.3);
-        draw_ring(self, right_x as f32, top_y as f32, 2.3);
+        self.draw_aa_ring(left_x as f32, top_y as f32, 2.3, 0.75, color);
+        self.draw_aa_ring(left_x as f32, bot_y as f32, 2.3, 0.75, color);
+        self.draw_aa_ring(right_x as f32, top_y as f32, 2.3, 0.75, color);
     }
 
     /// Draws a crisp Lucide-style Key icon centred on `(cx, cy)` for the `.env` Editor tab.
     pub fn draw_env_icon(&mut self, cx: i32, cy: i32, color: Rgb) {
         // Key bow (ring) on the left
-        let rx = (cx - 4) as f32;
-        let ry = cy as f32;
-        let r = 3.6f32;
-        let min_x = (rx - r - 2.0).floor() as i32;
-        let max_x = (rx + r + 2.0).ceil() as i32;
-        let min_y = (ry - r - 2.0).floor() as i32;
-        let max_y = (ry + r + 2.0).ceil() as i32;
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let d = ((px as f32 - rx).hypot(py as f32 - ry) - r).abs();
-                if d < 1.25 {
-                    let cov = ((1.25 - d) / 1.25).clamp(0.0, 1.0);
-                    self.blend_pixel(px, py, color, (cov * 255.0) as u8);
-                }
-            }
-        }
+        self.draw_aa_ring((cx - 4) as f32, cy as f32, 3.6, 0.7, color);
         // Horizontal shaft extending right from the ring
         let shaft_x = cx;
         let shaft_w = 8;
@@ -412,6 +430,9 @@ impl<'a> Canvas<'a> {
     }
 
     fn draw_aa_disc(&mut self, cx: f32, cy: f32, r: f32, color: Rgb) {
+        let cx = self.sf(cx);
+        let cy = self.sf(cy);
+        let r = self.sf(r);
         let min_x = (cx - r - 1.5).floor() as i32;
         let max_x = (cx + r + 1.5).ceil() as i32;
         let min_y = (cy - r - 1.5).floor() as i32;
@@ -428,6 +449,10 @@ impl<'a> Canvas<'a> {
     }
 
     fn draw_aa_ring(&mut self, cx: f32, cy: f32, r: f32, half_w: f32, color: Rgb) {
+        let cx = self.sf(cx);
+        let cy = self.sf(cy);
+        let r = self.sf(r);
+        let half_w = self.sf(half_w);
         let pad = r + half_w + 1.5;
         let min_x = (cx - pad).floor() as i32;
         let max_x = (cx + pad).ceil() as i32;
@@ -453,6 +478,11 @@ impl<'a> Canvas<'a> {
         half_w: f32,
         color: Rgb,
     ) {
+        let x0 = self.sf(x0);
+        let y0 = self.sf(y0);
+        let x1 = self.sf(x1);
+        let y1 = self.sf(y1);
+        let half_w = self.sf(half_w);
         let pad = half_w + 1.5;
         let min_x = (x0.min(x1) - pad).floor() as i32;
         let max_x = (x0.max(x1) + pad).ceil() as i32;
@@ -513,8 +543,10 @@ impl<'a> Canvas<'a> {
                 // 4-point concave sparkle with blue-to-violet gradient
                 let c_start = Rgb::from_hex(0x4285F4);
                 let c_end = Rgb::from_hex(0x9B72CB);
-                let r = 6.5f32;
-                let span = 7i32;
+                let pcx = self.s(cx);
+                let pcy = self.s(cy);
+                let r = self.sf(6.5);
+                let span = (r + 1.0).ceil() as i32;
                 for dy in -span..=span {
                     for dx in -span..=span {
                         let nx = (dx as f32 / r).abs();
@@ -524,7 +556,7 @@ impl<'a> Canvas<'a> {
                         if cov > 0.0 {
                             let t = (((dx + dy) as f32 / (2.0 * r)) + 0.5).clamp(0.0, 1.0);
                             let col = c_start.blend(c_end, (t * 255.0).round() as u8);
-                            self.blend_pixel(cx + dx, cy + dy, col, (cov * 255.0).round() as u8);
+                            self.blend_pixel(pcx + dx, pcy + dy, col, (cov * 255.0).round() as u8);
                         }
                     }
                 }
@@ -589,18 +621,93 @@ impl<'a> Canvas<'a> {
         text: &str,
         style: FontStyle,
         px_size: f32,
-        mut x: i32,
+        x: i32,
         baseline_y: i32,
         max_x: i32,
         color: Rgb,
     ) -> i32 {
+        let mut fx = x as f32;
+        let max_xf = max_x as f32;
+        let by = baseline_y as f32;
         for ch in text.chars() {
-            if x >= max_x {
+            if fx >= max_xf {
                 break;
             }
-            let adv = self.draw_char(font, ch, style, px_size, x, baseline_y, color);
-            x += adv;
+            let adv = self.draw_char_cells(font, ch, style, px_size, fx, by, color, false);
+            fx += adv;
         }
-        x
+        fx.round() as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaled_canvas_fills_2x_physical_region() {
+        let mut buf = vec![0u32; 40 * 40];
+        let mut canvas = Canvas::new_scaled(&mut buf, 40, 40, 2.0);
+        let red = Rgb::new(255, 0, 0);
+        canvas.fill_rect(5, 6, 4, 3, red);
+
+        let red_u32 = red.to_u32();
+        for y in 0..40 {
+            for x in 0..40 {
+                let inside = (10..18).contains(&x) && (12..18).contains(&y);
+                assert_eq!(buf[y * 40 + x] == red_u32, inside, "mismatch at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_rects_leave_no_gaps_at_fractional_scale() {
+        let mut buf = vec![0u32; 60 * 20];
+        let mut canvas = Canvas::new_scaled(&mut buf, 60, 20, 1.5);
+        let c1 = Rgb::new(10, 20, 30);
+        let c2 = Rgb::new(40, 50, 60);
+        canvas.fill_rect(0, 0, 9, 10, c1);
+        canvas.fill_rect(9, 0, 9, 10, c2);
+
+        // 0..18 logical * 1.5 = 0..27 physical; every pixel in [0, 27) must be filled
+        for x in 0..27 {
+            assert_ne!(buf[x], 0, "gap at physical x={x}");
+        }
+        assert_eq!(buf[27], 0);
+    }
+
+    #[test]
+    fn scaled_canvas_clamps_short_buffer_safely() {
+        let mut buf = vec![0u32; 20];
+        let mut canvas = Canvas::new_scaled(&mut buf, 10, 10, 2.0);
+        // Should not panic even though phys_w * phys_h (100) > buf.len() (20)
+        canvas.fill_rect(0, 0, 10, 10, Rgb::new(1, 2, 3));
+        assert_eq!(buf[0], Rgb::new(1, 2, 3).to_u32());
+    }
+
+    #[test]
+    fn scaled_font_keeps_logical_metrics_and_rasterizes_at_2x() {
+        let Ok(mut font) = FontEngine::new(None, 16.0, 1.25) else {
+            return;
+        };
+        let cw_1x = font.cell_w;
+        let ch_1x = font.cell_h;
+        let w_1x = font.measure_text("Hello world", 14.0);
+
+        font.set_scale(2.0, 1.25);
+        assert_eq!(font.cell_w, cw_1x);
+        assert_eq!(font.cell_h, ch_1x);
+        let w_2x = font.measure_text("Hello world", 14.0);
+        assert!(
+            (w_2x - w_1x).abs() <= 2,
+            "logical width drifted: 1x={w_1x}, 2x={w_2x}"
+        );
+
+        // Drawing into a 2x canvas should paint pixels in the 2x physical region
+        let mut buf = vec![0u32; 200 * 80];
+        let mut canvas = Canvas::new_scaled(&mut buf, 200, 80, 2.0);
+        canvas.draw_text_clipped(&mut font, "M", FontStyle::Regular, 16.0, 10, 20, 100, Rgb::new(255, 255, 255));
+        let lit_in_2x_region = (20..60).any(|x| (10..50).any(|y| buf[y * 200 + x] != 0));
+        assert!(lit_in_2x_region, "expected glyph pixels in 2x physical region");
     }
 }

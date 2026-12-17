@@ -75,6 +75,7 @@ pub struct FontEngine {
 
     pub active_path: PathBuf,
     pub size: f32,
+    pub scale: f32,
     pub cell_w: usize,
     pub cell_h: usize,
     pub baseline: i32,
@@ -120,6 +121,7 @@ impl FontEngine {
                 .collect(),
             active_path: reg_path,
             size,
+            scale: 1.0,
             cell_w: 9,
             cell_h: 18,
             baseline: 14,
@@ -152,13 +154,32 @@ impl FontEngine {
         self.builtin_cache.clear();
     }
 
+    /// Updates the HiDPI scale factor (e.g. `2.0` on macOS Retina displays)
+    /// and clears rasterized glyph caches so subsequent draws rasterize at
+    /// native physical pixel resolution.
+    pub fn set_scale(&mut self, scale: f32, line_height: f32) {
+        let clamped = scale.clamp(0.5, 4.0);
+        if (clamped - self.scale).abs() > 1e-4 {
+            self.scale = clamped;
+            self.set_size(self.size, line_height);
+            self.icon_cache.clear();
+        }
+    }
+
     /// Cell-sized coverage bitmap for block-element / box-drawing characters,
     /// built once per (char, cell size) and cached.
     pub fn builtin_glyph(&mut self, ch: char) -> Option<Arc<Vec<u8>>> {
+        self.builtin_glyph_sized(ch, self.cell_w, self.cell_h)
+    }
+
+    /// Procedural coverage bitmap for block-element / box-drawing characters
+    /// at explicit physical dimensions `(w, h)`.
+    pub fn builtin_glyph_sized(&mut self, ch: char, w: usize, h: usize) -> Option<Arc<Vec<u8>>> {
         if !('\u{2500}'..='\u{259F}').contains(&ch) {
             return None;
         }
-        let (w, h) = (self.cell_w, self.cell_h);
+        let w = w.max(1);
+        let h = h.max(1);
         self.builtin_cache
             .entry((ch, w, h))
             .or_insert_with(|| crate::ui::boxdraw::builtin_glyph(ch, w, h).map(Arc::new))
@@ -310,13 +331,15 @@ impl FontEngine {
     }
 
     pub fn measure_text_styled(&mut self, text: &str, style: FontStyle, px_size: f32) -> i32 {
-        let mut w = 0i32;
+        let scale = self.scale;
+        let phys_size = px_size * scale;
+        let mut w = 0.0f32;
         for ch in text.chars() {
             let ch = if ch == '\0' { ' ' } else { ch };
-            let g = self.rasterize(ch, style, px_size);
-            w += g.metrics.advance_width.round() as i32;
+            let g = self.rasterize(ch, style, phys_size);
+            w += g.metrics.advance_width / scale;
         }
-        w
+        w.round() as i32
     }
 }
 

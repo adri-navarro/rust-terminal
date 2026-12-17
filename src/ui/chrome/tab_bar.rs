@@ -13,7 +13,7 @@ use crate::usage::TimeRange;
 pub const TAB_BAR_H: usize = 44;
 pub const STATUS_BAR_H: usize = 26;
 
-// macOS unified title bar: physical-pixel left inset for the native traffic lights and the height
+// macOS unified title bar: logical-pixel left inset for the native traffic lights and the height
 // of the strip reserved at the top when the tab bar is hidden. Both stay 0 on other platforms.
 static TAB_BAR_LEFT_INSET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static TITLEBAR_STRIP_H: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -212,6 +212,11 @@ pub struct TabBarHitZones {
     pub settings_font_family_btns: Vec<(String, Rect)>,
     pub settings_theme_btns: Vec<(&'static str, Rect)>,
     pub settings_shortcut_btns: Vec<(SettingsShortcutTarget, Rect, Rect, Rect)>, // (target, row, change, reset)
+    pub settings_panel_toggle_btn: Option<Rect>,
+    pub settings_panel_copy_url_btn: Option<Rect>,
+    pub settings_panel_copy_token_btn: Option<Rect>,
+    pub settings_panel_copy_pairing_btn: Option<Rect>,
+    pub settings_panel_regen_btn: Option<Rect>,
     /// Per-row (top, bottom) spans in scroll-independent content coordinates (relative to body top at scroll 0).
     pub settings_row_spans: Vec<(i32, i32)>,
     pub settings_viewport_h: i32,
@@ -409,6 +414,11 @@ impl TabBarHitZones {
             settings_font_family_btns: Vec::new(),
             settings_theme_btns: Vec::new(),
             settings_shortcut_btns: Vec::new(),
+            settings_panel_toggle_btn: None,
+            settings_panel_copy_url_btn: None,
+            settings_panel_copy_token_btn: None,
+            settings_panel_copy_pairing_btn: None,
+            settings_panel_regen_btn: None,
             settings_row_spans: Vec::new(),
             settings_viewport_h: 0,
             settings_content_h: 0,

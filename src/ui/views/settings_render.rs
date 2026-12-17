@@ -767,4 +767,267 @@ pub(crate) fn render_settings_view(
             );
         }
     }
+
+    // Card 5: Second Panel (LAN Companion Server)
+    cur_y += sc_card_h + 14;
+    let panel_err_h = if sv.panel_error.is_some() { 26 } else { 0 };
+    let panel_card_h = 44 + 48 + 48 + 14 + panel_err_h;
+    hit_zones.settings_content_h = cur_y + panel_card_h + 14 + scroll_px - body_top;
+
+    if cur_y + panel_card_h > body_top && cur_y < content_bottom {
+        canvas.fill_rounded_rect(content_x, cur_y, content_w, panel_card_h, 10, theme.surface, 255);
+        canvas.stroke_rounded_rect(content_x, cur_y, content_w, panel_card_h, 10, theme.border, 210);
+
+        canvas.draw_text_clipped(
+            font,
+            "SECOND PANEL (LAN)",
+            FontStyle::Bold,
+            15.5,
+            content_x + 14,
+            cur_y + 25,
+            content_x + 260,
+            theme.fg_muted,
+        );
+
+        let (status_label, status_color) = if sv.panel_running {
+            ("RUNNING", theme.success)
+        } else if sv.panel_error.is_some() {
+            ("ERROR", theme.danger)
+        } else {
+            ("OFF", theme.fg_muted)
+        };
+        let st_w = font.measure_text(status_label, 13.5) + 18;
+        let st_x = content_x + content_w - st_w - 14;
+        canvas.fill_rounded_rect(st_x, cur_y + 9, st_w, 22, 6, status_color, 36);
+        canvas.stroke_rounded_rect(st_x, cur_y + 9, st_w, 22, 6, status_color, 210);
+        let st_tw = font.measure_text(status_label, 13.5);
+        canvas.draw_text_clipped(
+            font,
+            status_label,
+            FontStyle::Bold,
+            13.5,
+            st_x + (st_w - st_tw) / 2,
+            cur_y + 24,
+            st_x + st_w - 2,
+            status_color,
+        );
+        canvas.fill_rect(content_x + 10, cur_y + 36, content_w - 20, 1, theme.border);
+
+        // Row 1: Server status + Enable/Disable toggle
+        let r1_y = cur_y + 44;
+        let btn_h = 30i32;
+        let r1_btn_y = r1_y + 6;
+        let toggle_label = if cfg.panel.enabled { "Disable" } else { "Enable" };
+        let toggle_w = 88i32;
+        let toggle_btn = Rect {
+            x: content_x + content_w - toggle_w - 20,
+            y: r1_btn_y,
+            w: toggle_w,
+            h: btn_h,
+        };
+        let toggle_color = if cfg.panel.enabled {
+            theme.danger
+        } else {
+            theme.success
+        };
+        canvas.fill_rounded_rect(
+            toggle_btn.x,
+            toggle_btn.y,
+            toggle_btn.w,
+            toggle_btn.h,
+            6,
+            toggle_color,
+            34,
+        );
+        canvas.stroke_rounded_rect(
+            toggle_btn.x,
+            toggle_btn.y,
+            toggle_btn.w,
+            toggle_btn.h,
+            6,
+            toggle_color,
+            210,
+        );
+        let tw = font.measure_text(toggle_label, 15.0);
+        canvas.draw_text_clipped(
+            font,
+            toggle_label,
+            FontStyle::Bold,
+            15.0,
+            toggle_btn.x + (toggle_btn.w - tw) / 2,
+            r1_btn_y + 20,
+            toggle_btn.x + toggle_btn.w - 2,
+            toggle_color,
+        );
+
+        let url_text = sv
+            .panel_url
+            .as_deref()
+            .unwrap_or("Disabled — enable to connect Android tablet over LAN");
+        canvas.draw_text_clipped(
+            font,
+            "Server",
+            FontStyle::Bold,
+            16.5,
+            content_x + 24,
+            r1_y + 26,
+            content_x + 120,
+            theme.fg,
+        );
+        canvas.draw_text_clipped(
+            font,
+            url_text,
+            FontStyle::Regular,
+            15.0,
+            content_x + 120,
+            r1_y + 26,
+            toggle_btn.x - 12,
+            if sv.panel_running {
+                theme.accent
+            } else {
+                theme.fg_muted
+            },
+        );
+
+        // Row 2: Masked token + Copy URL / Copy Token / Copy JSON / Regenerate buttons
+        let r2_y = cur_y + 44 + 48;
+        let r2_btn_y = r2_y + 6;
+        let regen_w = 104i32;
+        let copy_json_w = 106i32;
+        let copy_tok_w = 102i32;
+        let copy_url_w = 90i32;
+
+        let regen_btn = Rect {
+            x: content_x + content_w - regen_w - 20,
+            y: r2_btn_y,
+            w: regen_w,
+            h: btn_h,
+        };
+        let copy_json_btn = Rect {
+            x: regen_btn.x - copy_json_w - 8,
+            y: r2_btn_y,
+            w: copy_json_w,
+            h: btn_h,
+        };
+        let copy_tok_btn = Rect {
+            x: copy_json_btn.x - copy_tok_w - 8,
+            y: r2_btn_y,
+            w: copy_tok_w,
+            h: btn_h,
+        };
+        let copy_url_btn = Rect {
+            x: copy_tok_btn.x - copy_url_w - 8,
+            y: r2_btn_y,
+            w: copy_url_w,
+            h: btn_h,
+        };
+
+        for (rect, lbl, accent_btn) in [
+            (copy_url_btn, "Copy URL", false),
+            (copy_tok_btn, "Copy Token", false),
+            (copy_json_btn, "Copy JSON", true),
+            (regen_btn, "Regenerate", false),
+        ] {
+            canvas.fill_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                6,
+                if accent_btn {
+                    theme.accent_soft
+                } else {
+                    theme.surface_alt
+                },
+                255,
+            );
+            canvas.stroke_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                6,
+                if accent_btn {
+                    theme.accent
+                } else {
+                    theme.border
+                },
+                210,
+            );
+            let lw = font.measure_text(lbl, 14.0);
+            canvas.draw_text_clipped(
+                font,
+                lbl,
+                if accent_btn {
+                    FontStyle::Bold
+                } else {
+                    FontStyle::Regular
+                },
+                14.0,
+                rect.x + (rect.w - lw) / 2,
+                r2_btn_y + 20,
+                rect.x + rect.w - 2,
+                if accent_btn {
+                    theme.accent
+                } else {
+                    theme.fg
+                },
+            );
+        }
+
+        let masked_tok = if cfg.panel.token.len() >= 12 {
+            format!(
+                "{}••••{}",
+                &cfg.panel.token[..6],
+                &cfg.panel.token[cfg.panel.token.len() - 4..]
+            )
+        } else if cfg.panel.token.is_empty() {
+            "Not generated yet".to_string()
+        } else {
+            "••••••••".to_string()
+        };
+        canvas.draw_text_clipped(
+            font,
+            "Pairing",
+            FontStyle::Bold,
+            16.5,
+            content_x + 24,
+            r2_y + 26,
+            content_x + 120,
+            theme.fg,
+        );
+        canvas.draw_text_clipped(
+            font,
+            &masked_tok,
+            FontStyle::Regular,
+            15.0,
+            content_x + 120,
+            r2_y + 26,
+            copy_url_btn.x - 12,
+            theme.fg_muted,
+        );
+
+        if let Some(err) = sv.panel_error {
+            canvas.draw_text_clipped(
+                font,
+                err,
+                FontStyle::Bold,
+                14.5,
+                content_x + 24,
+                cur_y + panel_card_h - 10,
+                content_x + content_w - 20,
+                theme.danger,
+            );
+        }
+
+        if r1_btn_y >= body_top && r1_btn_y + btn_h <= content_bottom + 20 {
+            hit_zones.settings_panel_toggle_btn = Some(toggle_btn);
+        }
+        if r2_btn_y >= body_top && r2_btn_y + btn_h <= content_bottom + 20 {
+            hit_zones.settings_panel_copy_url_btn = Some(copy_url_btn);
+            hit_zones.settings_panel_copy_token_btn = Some(copy_tok_btn);
+            hit_zones.settings_panel_copy_pairing_btn = Some(copy_json_btn);
+            hit_zones.settings_panel_regen_btn = Some(regen_btn);
+        }
+    }
 }

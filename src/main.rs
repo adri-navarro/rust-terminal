@@ -1,16 +1,27 @@
+use itsadri_terminal::config::Config;
+use itsadri_terminal::panel::{PanelService, generate_token, start_panel_server};
 use itsadri_terminal::telemetry;
 use itsadri_terminal::ui::AppOptions;
 use std::env;
 use std::process;
+use std::thread;
+use std::time::Duration;
 
 enum CliAction {
     ShowHelp,
     RunShell,
+    RunPanelServer {
+        bind_override: Option<String>,
+        port_override: Option<u16>,
+    },
     RunGui(AppOptions),
 }
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut shell_mode = false;
+    let mut panel_server_mode = false;
+    let mut panel_bind_override = None;
+    let mut panel_port_override = None;
     let mut shell_override = None;
     let mut theme_override = None;
 
@@ -19,6 +30,26 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         match args[i].as_str() {
             "--shell" => {
                 shell_mode = true;
+            }
+            "--panel-server" => {
+                panel_server_mode = true;
+            }
+            "--panel-bind" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--panel-bind requires an address (e.g. 0.0.0.0)".to_string());
+                };
+                panel_bind_override = Some(val.clone());
+                i += 1;
+            }
+            "--panel-port" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err("--panel-port requires a port number (e.g. 7842)".to_string());
+                };
+                let port = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --panel-port value: {val}"))?;
+                panel_port_override = Some(port);
+                i += 1;
             }
             "--exec" | "-e" => {
                 if let Some(cmd) = args.get(i + 1) {
@@ -42,7 +73,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
 
-    if shell_mode {
+    if panel_server_mode {
+        Ok(CliAction::RunPanelServer {
+            bind_override: panel_bind_override,
+            port_override: panel_port_override,
+        })
+    } else if shell_mode {
         Ok(CliAction::RunShell)
     } else {
         Ok(CliAction::RunGui(AppOptions {
@@ -62,6 +98,9 @@ USAGE:
 
 OPTIONS:
     --shell             Run the built-in interactive Rust shell directly in current TTY
+    --panel-server      Run the local Second Panel HTTP/SSE server headless (no GUI window)
+    --panel-bind <ADDR> Override bind address for --panel-server (default: 0.0.0.0)
+    --panel-port <PORT> Override port for --panel-server (default: 7842)
     --exec <COMMAND>    Use an external shell/command inside GUI tabs (e.g. /bin/bash, /bin/zsh)
     --theme <NAME>      Start with a theme (catppuccin-mocha, tokyo-night, rose-pine, gruvbox-dark, pure-black)
     -h, --help          Show this help message
@@ -111,6 +150,40 @@ fn main() {
         Ok(CliAction::RunShell) => {
             let code = itsadri_terminal::shell::run_interactive_shell();
             process::exit(code);
+        }
+        Ok(CliAction::RunPanelServer {
+            bind_override,
+            port_override,
+        }) => {
+            let mut cfg = Config::load();
+            if cfg.panel.token.trim().is_empty() {
+                cfg.panel.token = generate_token();
+                if let Err(err) = cfg.save() {
+                    tracing::warn!(error = %err, "Failed to persist generated panel token");
+                }
+            }
+            let bind = bind_override.unwrap_or_else(|| cfg.panel.bind.clone());
+            let port = port_override.unwrap_or(cfg.panel.port);
+            let service = PanelService::new_headless();
+            match start_panel_server(&bind, port, cfg.panel.token.clone(), service, true) {
+                Ok(handle) => {
+                    let pairing = handle.pairing_payload();
+                    let pairing_json = serde_json::to_string(&pairing).unwrap_or_default();
+                    println!("itsadri-terminal Second Panel server (headless)");
+                    println!("  Listening : {}", handle.local_addr());
+                    println!("  LAN URL   : {}", pairing.url);
+                    println!("  Token     : {}", pairing.token);
+                    println!("  Pairing   : {pairing_json}");
+                    println!("Press Ctrl+C to stop.");
+                    loop {
+                        thread::sleep(Duration::from_secs(3600));
+                    }
+                }
+                Err(err) => {
+                    eprintln!("itsadri-terminal panel-server error: {err}");
+                    process::exit(1);
+                }
+            }
         }
         Ok(CliAction::RunGui(opts)) => {
             if let Err(e) = itsadri_terminal::ui::run_gui(opts) {
