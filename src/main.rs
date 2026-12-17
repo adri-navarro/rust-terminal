@@ -1,5 +1,8 @@
 use itsadri_terminal::config::Config;
-use itsadri_terminal::panel::{PanelService, generate_token, start_panel_server};
+use itsadri_terminal::panel::{
+    MDNS_SERVICE_TYPE, PanelService, QrMatrix, generate_token, install_panel_service,
+    start_panel_server, uninstall_panel_service,
+};
 use itsadri_terminal::telemetry;
 use itsadri_terminal::ui::AppOptions;
 use std::env;
@@ -14,6 +17,8 @@ enum CliAction {
         bind_override: Option<String>,
         port_override: Option<u16>,
     },
+    InstallPanelService,
+    UninstallPanelService,
     RunGui(AppOptions),
 }
 
@@ -33,6 +38,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--panel-server" => {
                 panel_server_mode = true;
+            }
+            "--install-panel-service" => {
+                return Ok(CliAction::InstallPanelService);
+            }
+            "--uninstall-panel-service" => {
+                return Ok(CliAction::UninstallPanelService);
             }
             "--panel-bind" => {
                 let Some(val) = args.get(i + 1) else {
@@ -101,6 +112,8 @@ OPTIONS:
     --panel-server      Run the local Second Panel HTTP/SSE server headless (no GUI window)
     --panel-bind <ADDR> Override bind address for --panel-server (default: 0.0.0.0)
     --panel-port <PORT> Override port for --panel-server (default: 7842)
+    --install-panel-service    Install & start user daemon (launchd / systemd --user) for --panel-server
+    --uninstall-panel-service  Stop & remove the --panel-server user daemon
     --exec <COMMAND>    Use an external shell/command inside GUI tabs (e.g. /bin/bash, /bin/zsh)
     --theme <NAME>      Start with a theme (catppuccin-mocha, tokyo-night, rose-pine, gruvbox-dark, pure-black)
     -h, --help          Show this help message
@@ -172,8 +185,12 @@ fn main() {
                     println!("itsadri-terminal Second Panel server (headless)");
                     println!("  Listening : {}", handle.local_addr());
                     println!("  LAN URL   : {}", pairing.url);
+                    println!("  mDNS      : {MDNS_SERVICE_TYPE}");
                     println!("  Token     : {}", pairing.token);
                     println!("  Pairing   : {pairing_json}");
+                    if let Ok(qr) = QrMatrix::encode(&pairing_json) {
+                        println!("\nScan with second-panel-android:\n{}", qr.render_unicode());
+                    }
                     println!("Press Ctrl+C to stop.");
                     loop {
                         thread::sleep(Duration::from_secs(3600));
@@ -185,6 +202,20 @@ fn main() {
                 }
             }
         }
+        Ok(CliAction::InstallPanelService) => match install_panel_service() {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("itsadri-terminal error: {err}");
+                process::exit(1);
+            }
+        },
+        Ok(CliAction::UninstallPanelService) => match uninstall_panel_service() {
+            Ok(msg) => println!("{msg}"),
+            Err(err) => {
+                eprintln!("itsadri-terminal error: {err}");
+                process::exit(1);
+            }
+        },
         Ok(CliAction::RunGui(opts)) => {
             if let Err(e) = itsadri_terminal::ui::run_gui(opts) {
                 tracing::error!(error = %e, "GUI exited with error");

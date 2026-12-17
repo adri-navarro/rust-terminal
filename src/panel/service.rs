@@ -3,7 +3,8 @@
 use super::domain::{
     AgentDto, ApprovalDto, CommandDto, ComposeDirDto, ContainerDto, DockerDto, HealthDto,
     MonitorDto, PROTOCOL_VERSION, PanelError, PanelMode, PanelSnapshotDto, PanelSseEvent,
-    ServerDto, ServerInspectionDto, Shortcut, ShortcutAction, UsageDto, detect_hostname, unix_now,
+    ServerDto, ServerInspectionDto, Shortcut, ShortcutAction, ShortcutInput, UsageDto,
+    detect_hostname, slugify_shortcut_id, unix_now,
 };
 use super::ports::{HeadlessBridge, PanelBridge, ShortcutStore, TomlShortcutStore};
 use crate::agents::{ApprovalDecision, scan_agents};
@@ -401,6 +402,88 @@ impl PanelService {
             }
             Err(e) => Err(map_command_error(e)),
         }
+    }
+
+    pub fn list_shortcuts(&self) -> Result<Vec<Shortcut>, PanelError> {
+        self.shortcuts_store.load()
+    }
+
+    pub fn create_shortcut(&self, input: ShortcutInput) -> Result<Shortcut, PanelError> {
+        let mut shortcuts = self.shortcuts_store.load()?;
+        let base_id = input
+            .id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(slugify_shortcut_id)
+            .unwrap_or_else(|| slugify_shortcut_id(&input.label));
+
+        let mut candidate = base_id.clone();
+        let mut suffix = 2usize;
+        while shortcuts.iter().any(|s| s.id == candidate) {
+            candidate = format!("{base_id}-{suffix}");
+            suffix += 1;
+        }
+
+        let shortcut = Shortcut {
+            id: candidate,
+            label: input.label.trim().to_string(),
+            group: input.group.trim().to_string(),
+            icon: input.icon.trim().to_string(),
+            color: input.color.trim().to_string(),
+            action: input.action,
+        };
+        shortcut.validate()?;
+        shortcuts.push(shortcut.clone());
+        self.shortcuts_store.save(&shortcuts)?;
+        self.broadcast_event(&PanelSseEvent::Shortcuts(shortcuts));
+        Ok(shortcut)
+    }
+
+    pub fn update_shortcut(&self, id: &str, input: ShortcutInput) -> Result<Shortcut, PanelError> {
+        let mut shortcuts = self.shortcuts_store.load()?;
+        let Some(existing) = shortcuts.iter_mut().find(|s| s.id == id) else {
+            return Err(PanelError::NotFound(format!("Shortcut '{id}' not found")));
+        };
+        let updated = Shortcut {
+            id: id.to_string(),
+            label: input.label.trim().to_string(),
+            group: input.group.trim().to_string(),
+            icon: input.icon.trim().to_string(),
+            color: input.color.trim().to_string(),
+            action: input.action,
+        };
+        updated.validate()?;
+        *existing = updated.clone();
+        self.shortcuts_store.save(&shortcuts)?;
+        self.broadcast_event(&PanelSseEvent::Shortcuts(shortcuts));
+        Ok(updated)
+    }
+
+    pub fn delete_shortcut(&self, id: &str) -> Result<(), PanelError> {
+        let mut shortcuts = self.shortcuts_store.load()?;
+        let before = shortcuts.len();
+        shortcuts.retain(|s| s.id != id);
+        if shortcuts.len() == before {
+            return Err(PanelError::NotFound(format!("Shortcut '{id}' not found")));
+        }
+        self.shortcuts_store.save(&shortcuts)?;
+        self.broadcast_event(&PanelSseEvent::Shortcuts(shortcuts));
+        Ok(())
+    }
+
+    pub fn reorder_shortcuts(&self, ids: &[String]) -> Result<Vec<Shortcut>, PanelError> {
+        let mut shortcuts = self.shortcuts_store.load()?;
+        let mut reordered = Vec::with_capacity(shortcuts.len());
+        for id in ids {
+            if let Some(pos) = shortcuts.iter().position(|s| &s.id == id) {
+                reordered.push(shortcuts.remove(pos));
+            }
+        }
+        // Keep any remaining shortcuts not listed in `ids` at the end in their original order.
+        reordered.extend(shortcuts);
+        self.shortcuts_store.save(&reordered)?;
+        self.broadcast_event(&PanelSseEvent::Shortcuts(reordered.clone()));
+        Ok(reordered)
     }
 
     pub fn trigger_shortcut(&self, id: &str) -> Result<String, PanelError> {

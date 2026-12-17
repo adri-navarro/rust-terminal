@@ -3,8 +3,9 @@
 //! Built directly on `std::net::TcpListener` with zero async runtime overhead.
 
 use super::domain::{
-    PairingPayload, PanelError, constant_time_eq, detect_lan_ip, parse_time_range,
+    PairingPayload, PanelError, ShortcutInput, constant_time_eq, detect_lan_ip, parse_time_range,
 };
+use super::mdns::MdnsAdvertiser;
 use super::service::PanelService;
 use crate::monitor::ProcessSort;
 use serde::Deserialize;
@@ -26,6 +27,7 @@ pub struct PanelServerHandle {
     host: String,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
+    mdns: Option<MdnsAdvertiser>,
 }
 
 impl PanelServerHandle {
@@ -53,6 +55,9 @@ impl PanelServerHandle {
 
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(mut mdns) = self.mdns.take() {
+            mdns.stop();
+        }
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -121,12 +126,19 @@ pub fn start_panel_server(
         })
         .map_err(|e| format!("Failed to spawn panel accept thread: {e}"))?;
 
+    let mdns = if start_pollers && !local_addr.ip().is_loopback() {
+        MdnsAdvertiser::start(&host, local_addr.port())
+    } else {
+        None
+    };
+
     Ok(PanelServerHandle {
         local_addr,
         token,
         host,
         shutdown,
         accept_thread: Some(accept_thread),
+        mdns,
     })
 }
 
@@ -303,6 +315,35 @@ fn dispatch_route(
             let id = parse_u64(id_str, "command id")?;
             let message = service.stop_command(id)?;
             Ok(json!({ "ok": true, "id": id, "message": message }))
+        }
+        ("GET", ["api", "v1", "shortcuts"]) => {
+            let list = service.list_shortcuts()?;
+            Ok(serde_json::to_value(list).map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("POST", ["api", "v1", "shortcuts"]) => {
+            let body: ShortcutInput = parse_json_body(&req.body)?;
+            let created = service.create_shortcut(body)?;
+            Ok(serde_json::to_value(created).map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("POST", ["api", "v1", "shortcuts", "reorder"]) => {
+            #[derive(Deserialize)]
+            struct ReorderBody {
+                ids: Vec<String>,
+            }
+            let body: ReorderBody = parse_json_body(&req.body)?;
+            let list = service.reorder_shortcuts(&body.ids)?;
+            Ok(serde_json::to_value(list).map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("PUT", ["api", "v1", "shortcuts", id]) => {
+            let decoded = percent_decode(id);
+            let body: ShortcutInput = parse_json_body(&req.body)?;
+            let updated = service.update_shortcut(&decoded, body)?;
+            Ok(serde_json::to_value(updated).map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("DELETE", ["api", "v1", "shortcuts", id]) => {
+            let decoded = percent_decode(id);
+            service.delete_shortcut(&decoded)?;
+            Ok(json!({ "ok": true, "id": decoded }))
         }
         ("POST", ["api", "v1", "shortcuts", id, "trigger"]) => {
             let decoded = percent_decode(id);

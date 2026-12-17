@@ -67,6 +67,7 @@ pub struct SettingsViewState<'a> {
     pub font_presets: &'a [FontPreset],
     pub panel_running: bool,
     pub panel_url: Option<String>,
+    pub panel_pairing_json: Option<String>,
     pub panel_error: Option<&'a str>,
 }
 

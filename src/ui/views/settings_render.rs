@@ -1,6 +1,7 @@
 //! Settings tab renderer.
 
-use crate::config::{Config, Theme};
+use crate::config::{Config, Rgb, Theme};
+use crate::panel::{MDNS_SERVICE_TYPE, QrMatrix};
 use crate::ui::canvas::{Canvas, Rect};
 use crate::ui::chrome::tab_bar::{STATUS_BAR_H, TabBarHitZones, top_reserved};
 use crate::ui::font::{FontEngine, FontStyle};
@@ -770,8 +771,18 @@ pub(crate) fn render_settings_view(
 
     // Card 5: Second Panel (LAN Companion Server)
     cur_y += sc_card_h + 14;
+    let qr_matrix = sv
+        .panel_pairing_json
+        .as_deref()
+        .and_then(|j| QrMatrix::encode(j).ok());
+    let qr_cell = 4i32;
+    let qr_px = qr_matrix
+        .as_ref()
+        .map(|m| m.size as i32 * qr_cell)
+        .unwrap_or(0);
+    let qr_block_h = if qr_px > 0 { qr_px + 24 } else { 0 };
     let panel_err_h = if sv.panel_error.is_some() { 26 } else { 0 };
-    let panel_card_h = 44 + 48 + 48 + 14 + panel_err_h;
+    let panel_card_h = 44 + 48 + 48 + qr_block_h + 14 + panel_err_h;
     hit_zones.settings_content_h = cur_y + panel_card_h + 14 + scroll_px - body_top;
 
     if cur_y + panel_card_h > body_top && cur_y < content_bottom {
@@ -1006,6 +1017,62 @@ pub(crate) fn render_settings_view(
             copy_url_btn.x - 12,
             theme.fg_muted,
         );
+
+        if let Some(ref qr) = qr_matrix {
+            let qr_x = content_x + 24;
+            let qr_y = r2_y + 52;
+            let white = Rgb::from_hex(0xFFFFFF);
+            let black = Rgb::from_hex(0x000000);
+            canvas.fill_rounded_rect(qr_x - 4, qr_y - 4, qr_px + 8, qr_px + 8, 8, white, 255);
+            for my in 0..qr.size {
+                for mx in 0..qr.size {
+                    if qr.is_dark(mx, my) {
+                        canvas.fill_rect(
+                            qr_x + mx as i32 * qr_cell,
+                            qr_y + my as i32 * qr_cell,
+                            qr_cell,
+                            qr_cell,
+                            black,
+                        );
+                    }
+                }
+            }
+            let info_x = qr_x + qr_px + 20;
+            let info_max_x = content_x + content_w - 20;
+            if info_max_x > info_x + 80 {
+                canvas.draw_text_clipped(
+                    font,
+                    "Scan with second-panel-android",
+                    FontStyle::Bold,
+                    15.5,
+                    info_x,
+                    qr_y + 26,
+                    info_max_x,
+                    theme.fg,
+                );
+                let mdns_line = format!("mDNS: {MDNS_SERVICE_TYPE}");
+                canvas.draw_text_clipped(
+                    font,
+                    &mdns_line,
+                    FontStyle::Regular,
+                    14.5,
+                    info_x,
+                    qr_y + 50,
+                    info_max_x,
+                    theme.accent,
+                );
+                canvas.draw_text_clipped(
+                    font,
+                    "Or use Copy JSON / Copy URL above",
+                    FontStyle::Regular,
+                    14.0,
+                    info_x,
+                    qr_y + 74,
+                    info_max_x,
+                    theme.fg_muted,
+                );
+            }
+        }
 
         if let Some(err) = sv.panel_error {
             canvas.draw_text_clipped(

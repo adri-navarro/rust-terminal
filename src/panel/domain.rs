@@ -81,6 +81,69 @@ pub struct Shortcut {
     pub action: ShortcutAction,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub color: String,
+    pub action: ShortcutAction,
+}
+
+impl Shortcut {
+    pub fn validate(&self) -> Result<(), PanelError> {
+        if self.id.trim().is_empty() {
+            return Err(PanelError::BadRequest("Shortcut id cannot be empty".into()));
+        }
+        if self.label.trim().is_empty() {
+            return Err(PanelError::BadRequest(
+                "Shortcut label cannot be empty".into(),
+            ));
+        }
+        match &self.action {
+            ShortcutAction::OpenApp { app } if app.trim().is_empty() => {
+                Err(PanelError::BadRequest("App name cannot be empty".into()))
+            }
+            ShortcutAction::OpenUrl { url }
+                if !(url.trim().starts_with("http://") || url.trim().starts_with("https://")) =>
+            {
+                Err(PanelError::BadRequest(
+                    "URL must start with http:// or https://".into(),
+                ))
+            }
+            ShortcutAction::RunCommand { command, .. } if command.trim().is_empty() => {
+                Err(PanelError::BadRequest("Command cannot be empty".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+pub fn slugify_shortcut_id(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "shortcut".to_string()
+    } else {
+        trimmed
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingPayload {
     pub v: u32,
@@ -609,6 +672,7 @@ pub enum PanelSseEvent {
     ApprovalRequested(ApprovalDto),
     ApprovalDismissed(String),
     Commands(Vec<CommandDto>),
+    Shortcuts(Vec<Shortcut>),
     Docker(DockerDto),
     Servers(Vec<ServerDto>),
     Ping,
@@ -623,6 +687,7 @@ impl PanelSseEvent {
             Self::ApprovalRequested(_) => "approval_requested",
             Self::ApprovalDismissed(_) => "approval_dismissed",
             Self::Commands(_) => "commands",
+            Self::Shortcuts(_) => "shortcuts",
             Self::Docker(_) => "docker",
             Self::Servers(_) => "servers",
             Self::Ping => "ping",
@@ -637,6 +702,7 @@ impl PanelSseEvent {
             Self::ApprovalRequested(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
             Self::ApprovalDismissed(id) => serde_json::json!({ "id": id }).to_string(),
             Self::Commands(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
+            Self::Shortcuts(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
             Self::Docker(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
             Self::Servers(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
             Self::Ping => serde_json::json!({ "ts": unix_now() }).to_string(),

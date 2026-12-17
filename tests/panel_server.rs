@@ -4,8 +4,8 @@ use itsadri_terminal::commands::ports::{CommandRepository, ProcessRunner};
 use itsadri_terminal::docker::{DockerError, DockerManager, DockerProjectStore, SavedComposeDir};
 use itsadri_terminal::monitor::{MemoryInfo, ProcessInfo, RawSystemSample, SystemMonitor, SystemProbe};
 use itsadri_terminal::panel::{
-    PanelBridge, PanelError, PanelMode, PanelService, Shortcut, ShortcutAction, ShortcutStore,
-    TomlShortcutStore, constant_time_eq, generate_token, start_panel_server,
+    PanelBridge, PanelError, PanelMode, PanelService, QrMatrix, Shortcut, ShortcutAction,
+    ShortcutStore, TomlShortcutStore, constant_time_eq, generate_token, start_panel_server,
 };
 use itsadri_terminal::servers::{Server, ServerError, ServerManager, ServerRepository};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -110,12 +110,13 @@ impl ServerRepository for EmptyServerRepo {
     }
 }
 
-struct MemShortcutStore(Vec<Shortcut>);
+struct MemShortcutStore(Mutex<Vec<Shortcut>>);
 impl ShortcutStore for MemShortcutStore {
     fn load(&self) -> Result<Vec<Shortcut>, PanelError> {
-        Ok(self.0.clone())
+        Ok(self.0.lock().unwrap().clone())
     }
-    fn save(&self, _: &[Shortcut]) -> Result<(), PanelError> {
+    fn save(&self, items: &[Shortcut]) -> Result<(), PanelError> {
+        *self.0.lock().unwrap() = items.to_vec();
         Ok(())
     }
 }
@@ -226,7 +227,7 @@ fn panel_server_endpoints_auth_actions_and_sse() {
 
     let service = PanelService::new(
         bridge.clone(),
-        Arc::new(MemShortcutStore(shortcuts)),
+        Arc::new(MemShortcutStore(Mutex::new(shortcuts))),
         SystemMonitor::with_probe(Box::new(FakeProbe)),
         CommandManager::with_ports(Box::new(EmptyCmdRepo), Box::new(NoopRunner)),
         DockerManager::with_store(Box::new(EmptyDockerStore)),
@@ -361,7 +362,71 @@ fn panel_server_endpoints_auth_actions_and_sse() {
     }
     assert!(saw_event && saw_data, "expected approval_dismissed SSE frame");
 
+    // 8. Shortcuts CRUD (POST, GET, PUT, reorder, DELETE) + validation
+    let (status, created) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shortcuts",
+        Some(&token),
+        Some(r#"{"label":"Spotify","group":"Apps","icon":"music","action":{"type":"open_app","app":"Spotify"}}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(created["id"], "spotify");
+
+    // Validation rejects invalid URL scheme
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shortcuts",
+        Some(&token),
+        Some(r#"{"label":"Bad","action":{"type":"open_url","url":"javascript:alert(1)"}}"#),
+    );
+    assert_eq!(status, 400);
+
+    // Update shortcut
+    let (status, updated) = http_request(
+        addr,
+        "PUT",
+        "/api/v1/shortcuts/spotify",
+        Some(&token),
+        Some(r#"{"label":"Spotify Music","group":"Media","icon":"music","action":{"type":"open_app","app":"Spotify"}}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(updated["label"], "Spotify Music");
+
+    // Reorder puts spotify before run-tests
+    let (status, reordered) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shortcuts/reorder",
+        Some(&token),
+        Some(r#"{"ids":["spotify","run-tests"]}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(reordered[0]["id"], "spotify");
+    assert_eq!(reordered[1]["id"], "run-tests");
+
+    // Delete shortcut
+    let (status, _) = http_request(addr, "DELETE", "/api/v1/shortcuts/spotify", Some(&token), None);
+    assert_eq!(status, 200);
+    let (status, list) = http_request(addr, "GET", "/api/v1/shortcuts", Some(&token), None);
+    assert_eq!(status, 200);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
     handle.shutdown();
+}
+
+#[test]
+fn qr_matrix_encodes_pairing_payload_and_renders_unicode() {
+    let payload = r#"{"v":1,"host":"MacBook","url":"http://192.168.1.42:7842","token":"abc123"}"#;
+    let qr = QrMatrix::encode(payload).expect("encode qr");
+    assert!(qr.size >= 25);
+    // Quiet zone border is light
+    assert!(!qr.is_dark(0, 0));
+    assert!(qr.modules.iter().any(|&m| m));
+    let unicode = qr.render_unicode();
+    assert!(unicode.contains('█'));
+    assert!(unicode.lines().count() >= 12);
 }
 
 #[test]

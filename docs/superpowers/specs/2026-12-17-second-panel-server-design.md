@@ -110,6 +110,11 @@ JSON encoded in the QR code scanned once by `second-panel-android`:
 }
 ```
 
+### Discovery & Daemon
+- **mDNS / Bonjour:** advertises `_itsadri-panel._tcp` (TXT `v=1`, `host=<hostname>`) via `dns-sd` on macOS or `avahi-publish-service` on Linux whenever bound to a non-loopback address. Android clients can discover it with `NsdManager`.
+- **QR Pairing:** rendered in Settings tab and as compact Unicode blocks in `--panel-server` stdout.
+- **User Daemon:** `itsadri-terminal --install-panel-service` / `--uninstall-panel-service` manages a macOS LaunchAgent (`dev.itsadri.terminal-panel`) or Linux `systemd --user` unit (`itsadri-terminal-panel.service`).
+
 ### Security Rules
 - Every `/api/v1/*` route except `GET /api/v1/health` requires `Authorization: Bearer <token>` verified in constant time.
 - **No arbitrary shell execution endpoint.** The tablet can only trigger:
@@ -140,6 +145,7 @@ JSON encoded in the QR code scanned once by `second-panel-android`:
 - `event: approval_requested` — immediate push when a `PreToolUse` hook connects
 - `event: approval_dismissed` — immediate push when resolved elsewhere (e.g. GUI sidebar or ntfy)
 - `event: commands` — on status/log change of saved commands
+- `event: shortcuts` — immediately when shortcuts are created, updated, reordered, or deleted
 - `event: docker` — every 5 s or on compose action change (compose dirs + running containers)
 - `event: servers` — on server list / VPS inspection update
 - `event: ping` — every 15 s keep-alive
@@ -153,6 +159,11 @@ JSON encoded in the QR code scanned once by `second-panel-android`:
 | `POST` | `/api/v1/agents/{pid}/stop` | `{}` | Send `SIGTERM` to an agent PID |
 | `POST` | `/api/v1/commands/{id}/start` | `{}` | Start saved command |
 | `POST` | `/api/v1/commands/{id}/stop` | `{}` | Stop running saved command |
+| `GET` | `/api/v1/shortcuts` | `{}` | List all configured shortcuts (`panel_shortcuts.toml`) |
+| `POST` | `/api/v1/shortcuts` | `ShortcutInput` | Create a new shortcut (auto-slugs `id` if omitted), persists & broadcasts `shortcuts` |
+| `PUT` | `/api/v1/shortcuts/{id}` | `ShortcutInput` | Update an existing shortcut, persists & broadcasts `shortcuts` |
+| `DELETE` | `/api/v1/shortcuts/{id}` | `{}` | Delete a shortcut, persists & broadcasts `shortcuts` |
+| `POST` | `/api/v1/shortcuts/reorder` | `{ "ids": [...] }` | Reorder shortcuts grid, persists & broadcasts `shortcuts` |
 | `POST` | `/api/v1/shortcuts/{id}/trigger` | `{}` | Execute typed shortcut (`open_app`, `open_url`, `run_command`) |
 | `POST` | `/api/v1/docker/compose/{id}/action` | `{ "action": "up" \| "down" \| "restart" \| "rebuild" }` | Run Docker Compose action |
 | `POST` | `/api/v1/servers/{id}/inspect` | `{}` | Trigger non-interactive SSH VPS Compose stack inspection |

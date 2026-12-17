@@ -1370,6 +1370,11 @@ impl TerminalApp {
             None
         };
         let settings_view = if self.settings.open {
+            let panel_pairing = self.panel_server.as_ref().map(|h| h.pairing_payload());
+            let panel_url = panel_pairing.as_ref().map(|p| p.url.clone());
+            let panel_pairing_json = panel_pairing
+                .as_ref()
+                .and_then(|p| serde_json::to_string(p).ok());
             Some(SettingsViewState {
                 selected: self.settings.selected,
                 recording_shortcut: self.settings.recording_shortcut,
@@ -1377,7 +1382,8 @@ impl TerminalApp {
                 scroll: self.settings.scroll,
                 font_presets: &self.font_presets,
                 panel_running: self.panel_server.is_some(),
-                panel_url: self.panel_server.as_ref().map(|h| h.pairing_payload().url),
+                panel_url,
+                panel_pairing_json,
                 panel_error: self.panel_error.as_deref(),
             })
         } else {
