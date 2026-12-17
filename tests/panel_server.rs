@@ -5,7 +5,8 @@ use itsadri_terminal::docker::{DockerError, DockerManager, DockerProjectStore, S
 use itsadri_terminal::monitor::{MemoryInfo, ProcessInfo, RawSystemSample, SystemMonitor, SystemProbe};
 use itsadri_terminal::panel::{
     PanelBridge, PanelError, PanelMode, PanelService, QrMatrix, Shortcut, ShortcutAction,
-    ShortcutStore, TomlShortcutStore, constant_time_eq, generate_token, start_panel_server,
+    ShortcutStore, SystemOp, TabDto, TomlShortcutStore, constant_time_eq, encode_tab_key,
+    generate_token, start_panel_server,
 };
 use itsadri_terminal::servers::{Server, ServerError, ServerManager, ServerRepository};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -125,6 +126,9 @@ struct TestBridge {
     approvals: Mutex<Vec<PendingApproval>>,
     resolved: Mutex<Vec<(String, ApprovalDecision)>>,
     terminal_runs: Mutex<Vec<(String, Option<String>)>>,
+    tabs: Mutex<Vec<TabDto>>,
+    focused_tabs: Mutex<Vec<usize>>,
+    tab_inputs: Mutex<Vec<(usize, Vec<u8>)>>,
 }
 
 impl TestBridge {
@@ -141,6 +145,38 @@ impl TestBridge {
             }]),
             resolved: Mutex::new(Vec::new()),
             terminal_runs: Mutex::new(Vec::new()),
+            tabs: Mutex::new(vec![
+                TabDto {
+                    index: 0,
+                    title: "rust-terminal".into(),
+                    cwd: "/tmp/proj".into(),
+                    active: true,
+                    has_bell: false,
+                    shell_pid: Some(4242),
+                    last_output_elapsed_secs: 1,
+                    tail_lines: vec![
+                        "line 1".into(),
+                        "line 2".into(),
+                        "test result: ok".into(),
+                    ],
+                    agent_status: None,
+                    agent_name: None,
+                },
+                TabDto {
+                    index: 1,
+                    title: "server-logs".into(),
+                    cwd: "/tmp/srv".into(),
+                    active: false,
+                    has_bell: true,
+                    shell_pid: Some(4243),
+                    last_output_elapsed_secs: 12,
+                    tail_lines: vec!["listening on :8080".into()],
+                    agent_status: None,
+                    agent_name: None,
+                },
+            ]),
+            focused_tabs: Mutex::new(Vec::new()),
+            tab_inputs: Mutex::new(Vec::new()),
         }
     }
 }
@@ -167,6 +203,26 @@ impl PanelBridge for TestBridge {
             .lock()
             .unwrap()
             .push((command.to_string(), directory.map(str::to_string)));
+        Ok(())
+    }
+
+    fn tabs(&self) -> Vec<TabDto> {
+        self.tabs.lock().unwrap().clone()
+    }
+
+    fn focus_tab(&self, index: usize) -> Result<(), String> {
+        if index >= self.tabs.lock().unwrap().len() {
+            return Err(format!("Tab {index} out of range"));
+        }
+        self.focused_tabs.lock().unwrap().push(index);
+        Ok(())
+    }
+
+    fn send_tab_input(&self, index: usize, bytes: Vec<u8>) -> Result<(), String> {
+        if index >= self.tabs.lock().unwrap().len() {
+            return Err(format!("Tab {index} out of range"));
+        }
+        self.tab_inputs.lock().unwrap().push((index, bytes));
         Ok(())
     }
 }
@@ -413,7 +469,267 @@ fn panel_server_endpoints_auth_actions_and_sse() {
     assert_eq!(status, 200);
     assert_eq!(list.as_array().unwrap().len(), 1);
 
+    // 9. System shortcuts validation & system endpoints
+    let (status, sys_sc) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shortcuts",
+        Some(&token),
+        Some(r#"{"label":"Mute","group":"System","icon":"volume-x","action":{"type":"system","op":"volume_mute"}}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(sys_sc["id"], "mute");
+    assert_eq!(sys_sc["action"]["type"], "system");
+    assert_eq!(sys_sc["action"]["op"], "volume_mute");
+
+    // Reject volume_set out of range and unsafe keystroke
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/shortcuts",
+        Some(&token),
+        Some(r#"{"label":"BadVol","action":{"type":"system","op":"volume_set","value":150}}"#),
+    );
+    assert_eq!(status, 400);
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/system/action",
+        Some(&token),
+        Some(r#"{"op":"keystroke","text":"cmd+;rm -rf"}"#),
+    );
+    assert_eq!(status, 400);
+
+    let (status, sys_state) = http_request(addr, "GET", "/api/v1/system", Some(&token), None);
+    assert_eq!(status, 200);
+    assert!(sys_state.is_object());
+
+    // 10. Terminal tabs list, tail preview, focus, and quick input
+    let (status, tabs) = http_request(addr, "GET", "/api/v1/tabs", Some(&token), None);
+    assert_eq!(status, 200);
+    assert_eq!(tabs.as_array().unwrap().len(), 2);
+    assert_eq!(tabs[0]["title"], "rust-terminal");
+    assert_eq!(tabs[1]["has_bell"], true);
+
+    let (status, tail) = http_request(addr, "GET", "/api/v1/tabs/0/tail?lines=2", Some(&token), None);
+    assert_eq!(status, 200);
+    assert_eq!(tail["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(tail["lines"][1], "test result: ok");
+
+    let (status, _) = http_request(addr, "POST", "/api/v1/tabs/1/focus", Some(&token), Some("{}"));
+    assert_eq!(status, 200);
+    assert_eq!(*bridge.focused_tabs.lock().unwrap(), vec![1]);
+
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/tabs/0/input",
+        Some(&token),
+        Some(r#"{"key":"ctrl_c"}"#),
+    );
+    assert_eq!(status, 200);
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/tabs/0/input",
+        Some(&token),
+        Some(r#"{"text":"yes","enter":true}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        *bridge.tab_inputs.lock().unwrap(),
+        vec![(0, vec![0x03]), (0, b"yes\r".to_vec())]
+    );
+
+    // Invalid tab key returns 400
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/tabs/0/input",
+        Some(&token),
+        Some(r#"{"key":"bogus_key"}"#),
+    );
+    assert_eq!(status, 400);
+
+    // 11. Docker container logs validates container ID against flags/injection
+    let (status, _) = http_request(
+        addr,
+        "GET",
+        "/api/v1/docker/containers/--help/logs",
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 400);
+
+    // 12. Commands CRUD (POST, GET, PUT, DELETE) + validation
+    let (status, created_cmd) = http_request(
+        addr,
+        "POST",
+        "/api/v1/commands",
+        Some(&token),
+        Some(r#"{"name":"Dev Server","command":"npm run dev","directory":"~/app"}"#),
+    );
+    assert_eq!(status, 200);
+    let cmd_id = created_cmd["id"].as_u64().unwrap();
+    assert_eq!(created_cmd["name"], "Dev Server");
+    assert_eq!(created_cmd["command"], "npm run dev");
+
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/commands",
+        Some(&token),
+        Some(r#"{"name":"Empty","command":"   "}"#),
+    );
+    assert_eq!(status, 400);
+
+    let (status, updated_cmd) = http_request(
+        addr,
+        "PUT",
+        &format!("/api/v1/commands/{cmd_id}"),
+        Some(&token),
+        Some(r#"{"name":"API Dev","command":"cargo run","directory":"~/api"}"#),
+    );
+    assert_eq!(status, 200);
+    assert_eq!(updated_cmd["name"], "API Dev");
+    assert_eq!(updated_cmd["command"], "cargo run");
+
+    let (status, cmd_list) = http_request(addr, "GET", "/api/v1/commands", Some(&token), None);
+    assert_eq!(status, 200);
+    assert_eq!(cmd_list.as_array().unwrap().len(), 1);
+
+    let (status, _) = http_request(
+        addr,
+        "DELETE",
+        &format!("/api/v1/commands/{cmd_id}"),
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 200);
+    let (status, cmd_list) = http_request(addr, "GET", "/api/v1/commands", Some(&token), None);
+    assert_eq!(status, 200);
+    assert!(cmd_list.as_array().unwrap().is_empty());
+
+    // 13. Git endpoints (unscanned path rejected with 404)
+    let (status, git_dto) = http_request(addr, "GET", "/api/v1/git", Some(&token), None);
+    assert_eq!(status, 200);
+    assert!(git_dto["repos"].is_array());
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/git/action",
+        Some(&token),
+        Some(r#"{"path":"/etc","action":"fetch"}"#),
+    );
+    assert_eq!(status, 404);
+
+    // 14. Remote VPS stack endpoints return 404 for unknown server
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/api/v1/servers/999/stacks/web/action",
+        Some(&token),
+        Some(r#"{"action":"restart"}"#),
+    );
+    assert_eq!(status, 404);
+    let (status, _) = http_request(
+        addr,
+        "GET",
+        "/api/v1/servers/999/stacks/web/logs?tail=20",
+        Some(&token),
+        None,
+    );
+    assert_eq!(status, 404);
+
     handle.shutdown();
+}
+
+#[test]
+fn git_open_terminal_and_remote_stack_commands() {
+    use itsadri_terminal::servers::RemoteStack;
+
+    // Verify RemoteStack compose helpers quote paths safely
+    let stack = RemoteStack {
+        name: "my-app".into(),
+        working_dir: "/srv/my app".into(),
+        config_files: vec!["docker-compose.yml".into(), "docker-compose.prod.yml".into()],
+        containers: Vec::new(),
+        env_files: Vec::new(),
+    };
+    assert_eq!(
+        stack.compose_restart_cmd(),
+        "cd '/srv/my app' && docker compose -f 'docker-compose.yml' -f 'docker-compose.prod.yml' restart"
+    );
+    assert_eq!(
+        stack.compose_down_cmd(),
+        "cd '/srv/my app' && docker compose -f 'docker-compose.yml' -f 'docker-compose.prod.yml' down"
+    );
+    assert_eq!(
+        stack.compose_logs_tail_cmd(500),
+        "cd '/srv/my app' && docker compose -f 'docker-compose.yml' -f 'docker-compose.prod.yml' logs --no-color --tail=200"
+    );
+
+    // Verify git scan + open_terminal action against a temporary directory
+    let root = std::env::temp_dir().join(format!("itsadri-panel-git-{}", std::process::id()));
+    let repo_dir = root.join("demo-repo");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let init_status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("run git init");
+    assert!(init_status.success(), "git init failed");
+
+    let bridge = Arc::new(TestBridge::new());
+    let service = PanelService::new(
+        bridge.clone(),
+        Arc::new(MemShortcutStore(Mutex::new(Vec::new()))),
+        SystemMonitor::with_probe(Box::new(FakeProbe)),
+        CommandManager::with_ports(Box::new(EmptyCmdRepo), Box::new(NoopRunner)),
+        DockerManager::with_store(Box::new(EmptyDockerStore)),
+        ServerManager::with_repo(Box::new(EmptyServerRepo)),
+    );
+    service.set_git_scan_roots(vec![root.to_string_lossy().into_owned()]);
+    let git = service.refresh_git();
+    assert_eq!(git.repos.len(), 1);
+    let scanned_path = git.repos[0].path.clone();
+
+    service
+        .git_repo_action(&scanned_path, "open_terminal")
+        .expect("open_terminal on scanned repo");
+    assert_eq!(
+        *bridge.terminal_runs.lock().unwrap(),
+        vec![(String::new(), Some(scanned_path))]
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn encode_tab_key_and_system_shortcut_toml_roundtrip() {
+    assert_eq!(encode_tab_key("ctrl_c").unwrap(), vec![0x03]);
+    assert_eq!(encode_tab_key("y_enter").unwrap(), b"y\r".to_vec());
+    assert!(encode_tab_key("nope").is_err());
+
+    let dir = std::env::temp_dir().join(format!("itsadri-panel-sys-{}", std::process::id()));
+    let path = dir.join("panel_shortcuts.toml");
+    let store = TomlShortcutStore::new(path);
+    let items = vec![Shortcut {
+        id: "vol-50".into(),
+        label: "Volume 50%".into(),
+        group: "System".into(),
+        icon: "volume-2".into(),
+        color: "blue".into(),
+        action: ShortcutAction::System {
+            op: SystemOp::VolumeSet,
+            value: Some(50),
+            text: None,
+        },
+    }];
+    store.save(&items).expect("save system shortcut");
+    assert_eq!(store.load().expect("load system shortcut"), items);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

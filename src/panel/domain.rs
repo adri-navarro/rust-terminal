@@ -3,6 +3,7 @@
 use crate::agents::{AgentEntry, AgentSource, AgentStatus, PendingApproval};
 use crate::commands::ManagedCommand;
 use crate::docker::{ComposeDir, RunningContainer};
+use crate::git::{GitSnapshot, RepoInfo};
 use crate::monitor::{DiskInfo, MemoryInfo, ProcessInfo, SystemSnapshot};
 use crate::servers::{RemoteContainer, RemoteStack, Server, ServerCommand, ServerInspection};
 use crate::usage::{AgentUsage, ModelUsage, TimeRange, TokenStats, UsageReport, WindowQuota};
@@ -51,6 +52,25 @@ impl PanelError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SystemOp {
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    VolumeSet,
+    BrightnessUp,
+    BrightnessDown,
+    MediaPlayPause,
+    MediaNext,
+    MediaPrev,
+    LockScreen,
+    SleepDisplay,
+    ToggleDnd,
+    PasteText,
+    Keystroke,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ShortcutAction {
     OpenApp {
@@ -65,6 +85,13 @@ pub enum ShortcutAction {
         directory: Option<String>,
         #[serde(default)]
         in_terminal: bool,
+    },
+    System {
+        op: SystemOp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
 }
 
@@ -118,6 +145,31 @@ impl Shortcut {
             }
             ShortcutAction::RunCommand { command, .. } if command.trim().is_empty() => {
                 Err(PanelError::BadRequest("Command cannot be empty".into()))
+            }
+            ShortcutAction::System {
+                op: SystemOp::VolumeSet,
+                value,
+                ..
+            } => match value {
+                Some(v) if (0..=100).contains(v) => Ok(()),
+                _ => Err(PanelError::BadRequest(
+                    "volume_set requires 'value' between 0 and 100".into(),
+                )),
+            },
+            ShortcutAction::System {
+                op: SystemOp::PasteText,
+                text,
+                ..
+            } if text.as_deref().unwrap_or("").is_empty() => Err(PanelError::BadRequest(
+                "paste_text requires non-empty 'text'".into(),
+            )),
+            ShortcutAction::System {
+                op: SystemOp::Keystroke,
+                text,
+                ..
+            } => {
+                let raw = text.as_deref().unwrap_or("").trim();
+                super::system::parse_keystroke(raw).map(|_| ())
             }
             _ => Ok(()),
         }
@@ -406,6 +458,8 @@ pub struct AgentDto {
     pub source: String,
     pub tab_index: Option<usize>,
     pub tab_title: Option<String>,
+    #[serde(default)]
+    pub tail_lines: Vec<String>,
 }
 
 impl From<&AgentEntry> for AgentDto {
@@ -431,7 +485,64 @@ impl From<&AgentEntry> for AgentDto {
             source: source.to_string(),
             tab_index,
             tab_title,
+            tail_lines: Vec::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NowPlayingDto {
+    pub app: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemStateDto {
+    pub volume_pct: Option<u8>,
+    pub muted: Option<bool>,
+    pub battery_pct: Option<u8>,
+    pub battery_charging: Option<bool>,
+    pub now_playing: Option<NowPlayingDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDto {
+    pub index: usize,
+    pub title: String,
+    pub cwd: String,
+    pub active: bool,
+    pub has_bell: bool,
+    pub shell_pid: Option<u32>,
+    pub last_output_elapsed_secs: u64,
+    #[serde(default)]
+    pub tail_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+}
+
+/// Encodes a named quick-key action into terminal PTY bytes.
+pub fn encode_tab_key(key: &str) -> Result<Vec<u8>, PanelError> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "ctrl_c" | "ctrl+c" | "sigint" => Ok(vec![0x03]),
+        "ctrl_d" | "ctrl+d" | "eof" => Ok(vec![0x04]),
+        "ctrl_z" | "ctrl+z" => Ok(vec![0x1a]),
+        "ctrl_l" | "ctrl+l" => Ok(vec![0x0c]),
+        "enter" | "return" => Ok(vec![b'\r']),
+        "escape" | "esc" => Ok(vec![0x1b]),
+        "tab" => Ok(vec![b'\t']),
+        "up" => Ok(b"\x1b[A".to_vec()),
+        "down" => Ok(b"\x1b[B".to_vec()),
+        "right" => Ok(b"\x1b[C".to_vec()),
+        "left" => Ok(b"\x1b[D".to_vec()),
+        "y_enter" => Ok(b"y\r".to_vec()),
+        "n_enter" => Ok(b"n\r".to_vec()),
+        other => Err(PanelError::BadRequest(format!(
+            "Unsupported tab key '{other}'; expected ctrl_c|ctrl_d|ctrl_z|ctrl_l|enter|escape|tab|up|down|left|right|y_enter|n_enter"
+        ))),
     }
 }
 
@@ -454,6 +565,83 @@ impl From<&PendingApproval> for ApprovalDto {
             cwd: a.cwd.clone(),
             command: a.command.clone(),
             reason: a.reason.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandInput {
+    #[serde(default)]
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub directory: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitRepoDto {
+    pub name: String,
+    pub path: String,
+    pub has_git: bool,
+    pub branch: String,
+    pub detached: bool,
+    pub staged: usize,
+    pub modified: usize,
+    pub untracked: usize,
+    pub dirty: bool,
+    pub ahead: usize,
+    pub behind: usize,
+    pub stash_count: usize,
+    pub last_commit_epoch: i64,
+    pub last_commit_hash: String,
+    pub last_commit_subject: String,
+    pub github_slug: Option<String>,
+}
+
+impl From<&RepoInfo> for GitRepoDto {
+    fn from(r: &RepoInfo) -> Self {
+        Self {
+            name: r.name.clone(),
+            path: r.path.to_string_lossy().into_owned(),
+            has_git: r.has_git,
+            branch: r.branch.clone(),
+            detached: r.detached,
+            staged: r.staged,
+            modified: r.modified,
+            untracked: r.untracked,
+            dirty: r.is_dirty(),
+            ahead: r.ahead,
+            behind: r.behind,
+            stash_count: r.stash_count,
+            last_commit_epoch: r.last_commit_epoch,
+            last_commit_hash: r.last_commit_hash.clone(),
+            last_commit_subject: r.last_commit_subject.clone(),
+            github_slug: r.github_slug.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitDto {
+    pub roots: Vec<String>,
+    pub repos: Vec<GitRepoDto>,
+    pub dirty_count: usize,
+    pub unpushed_count: usize,
+    pub scanned_at_epoch: i64,
+}
+
+impl From<&GitSnapshot> for GitDto {
+    fn from(s: &GitSnapshot) -> Self {
+        Self {
+            roots: s
+                .roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            repos: s.repos.iter().map(GitRepoDto::from).collect(),
+            dirty_count: s.dirty_count(),
+            unpushed_count: s.unpushed_count(),
+            scanned_at_epoch: s.scanned_at_epoch,
         }
     }
 }
@@ -656,17 +844,22 @@ pub struct PanelSnapshotDto {
     pub generated_at: u64,
     pub usage: Option<UsageDto>,
     pub monitor: Option<MonitorDto>,
+    pub system: Option<SystemStateDto>,
+    pub tabs: Vec<TabDto>,
     pub agents: Vec<AgentDto>,
     pub approvals: Vec<ApprovalDto>,
     pub commands: Vec<CommandDto>,
     pub shortcuts: Vec<Shortcut>,
     pub docker: DockerDto,
     pub servers: Vec<ServerDto>,
+    pub git: Option<GitDto>,
 }
 
 #[derive(Debug, Clone)]
 pub enum PanelSseEvent {
     Monitor(MonitorDto),
+    System(SystemStateDto),
+    Tabs(Vec<TabDto>),
     Agents(Vec<AgentDto>),
     Usage(UsageDto),
     ApprovalRequested(ApprovalDto),
@@ -675,6 +868,7 @@ pub enum PanelSseEvent {
     Shortcuts(Vec<Shortcut>),
     Docker(DockerDto),
     Servers(Vec<ServerDto>),
+    Git(GitDto),
     Ping,
 }
 
@@ -682,6 +876,8 @@ impl PanelSseEvent {
     pub fn event_name(&self) -> &'static str {
         match self {
             Self::Monitor(_) => "monitor",
+            Self::System(_) => "system",
+            Self::Tabs(_) => "tabs",
             Self::Agents(_) => "agents",
             Self::Usage(_) => "usage",
             Self::ApprovalRequested(_) => "approval_requested",
@@ -690,6 +886,7 @@ impl PanelSseEvent {
             Self::Shortcuts(_) => "shortcuts",
             Self::Docker(_) => "docker",
             Self::Servers(_) => "servers",
+            Self::Git(_) => "git",
             Self::Ping => "ping",
         }
     }
@@ -697,6 +894,8 @@ impl PanelSseEvent {
     pub fn to_sse_frame(&self) -> String {
         let data = match self {
             Self::Monitor(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+            Self::System(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+            Self::Tabs(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
             Self::Agents(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
             Self::Usage(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
             Self::ApprovalRequested(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
@@ -705,6 +904,7 @@ impl PanelSseEvent {
             Self::Shortcuts(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
             Self::Docker(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
             Self::Servers(v) => serde_json::to_string(v).unwrap_or_else(|_| "[]".into()),
+            Self::Git(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
             Self::Ping => serde_json::json!({ "ts": unix_now() }).to_string(),
         };
         format!("event: {}\ndata: {data}\n\n", self.event_name())

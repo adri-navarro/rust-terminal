@@ -3,7 +3,8 @@
 //! Built directly on `std::net::TcpListener` with zero async runtime overhead.
 
 use super::domain::{
-    PairingPayload, PanelError, ShortcutInput, constant_time_eq, detect_lan_ip, parse_time_range,
+    CommandInput, PairingPayload, PanelError, ShortcutInput, SystemOp, constant_time_eq,
+    detect_lan_ip, parse_time_range,
 };
 use super::mdns::MdnsAdvertiser;
 use super::service::PanelService;
@@ -306,6 +307,26 @@ fn dispatch_route(
             service.stop_agent(pid)?;
             Ok(json!({ "ok": true, "pid": pid }))
         }
+        ("GET", ["api", "v1", "commands"]) => {
+            Ok(serde_json::to_value(service.commands_dto())
+                .map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("POST", ["api", "v1", "commands"]) => {
+            let body: CommandInput = parse_json_body(&req.body)?;
+            let created = service.create_command(body)?;
+            Ok(serde_json::to_value(created).map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("PUT", ["api", "v1", "commands", id_str]) => {
+            let id = parse_u64(id_str, "command id")?;
+            let body: CommandInput = parse_json_body(&req.body)?;
+            let updated = service.update_command(id, body)?;
+            Ok(serde_json::to_value(updated).map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("DELETE", ["api", "v1", "commands", id_str]) => {
+            let id = parse_u64(id_str, "command id")?;
+            service.delete_command(id)?;
+            Ok(json!({ "ok": true, "id": id }))
+        }
         ("POST", ["api", "v1", "commands", id_str, "start"]) => {
             let id = parse_u64(id_str, "command id")?;
             service.start_command(id)?;
@@ -350,6 +371,75 @@ fn dispatch_route(
             let message = service.trigger_shortcut(&decoded)?;
             Ok(json!({ "ok": true, "id": decoded, "message": message }))
         }
+        ("GET", ["api", "v1", "system"]) => {
+            Ok(serde_json::to_value(service.system_state())
+                .map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("POST", ["api", "v1", "system", "action"]) => {
+            #[derive(Deserialize)]
+            struct SystemActionBody {
+                op: SystemOp,
+                #[serde(default)]
+                value: Option<i32>,
+                #[serde(default)]
+                text: Option<String>,
+            }
+            let body: SystemActionBody = parse_json_body(&req.body)?;
+            let (message, state) =
+                service.execute_system_action(&body.op, body.value, body.text.as_deref())?;
+            Ok(json!({ "ok": true, "message": message, "state": state }))
+        }
+        ("GET", ["api", "v1", "tabs"]) => {
+            Ok(serde_json::to_value(service.tabs())
+                .map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("GET", ["api", "v1", "tabs", idx_str, "tail"]) => {
+            let idx = idx_str
+                .parse::<usize>()
+                .map_err(|_| PanelError::BadRequest(format!("Invalid tab index '{idx_str}'")))?;
+            let lines = req
+                .query
+                .get("lines")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(40);
+            let tail = service.tab_tail(idx, lines)?;
+            Ok(json!({ "index": idx, "lines": tail }))
+        }
+        ("POST", ["api", "v1", "tabs", idx_str, "focus"]) => {
+            let idx = idx_str
+                .parse::<usize>()
+                .map_err(|_| PanelError::BadRequest(format!("Invalid tab index '{idx_str}'")))?;
+            service.focus_tab(idx)?;
+            Ok(json!({ "ok": true, "index": idx }))
+        }
+        ("POST", ["api", "v1", "tabs", idx_str, "input"]) => {
+            #[derive(Deserialize)]
+            struct TabInputBody {
+                #[serde(default)]
+                key: Option<String>,
+                #[serde(default)]
+                text: Option<String>,
+                #[serde(default)]
+                enter: bool,
+            }
+            let idx = idx_str
+                .parse::<usize>()
+                .map_err(|_| PanelError::BadRequest(format!("Invalid tab index '{idx_str}'")))?;
+            let body: TabInputBody = parse_json_body(&req.body)?;
+            let message =
+                service.send_tab_input(idx, body.key.as_deref(), body.text.as_deref(), body.enter)?;
+            Ok(json!({ "ok": true, "index": idx, "message": message }))
+        }
+        ("GET", ["api", "v1", "docker", "containers", id, "logs"]) => {
+            let decoded = percent_decode(id);
+            let tail = req
+                .query
+                .get("tail")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50);
+            let lines = service.docker_container_logs(&decoded, tail)?;
+            Ok(json!({ "id": decoded, "lines": lines }))
+        }
         ("POST", ["api", "v1", "docker", "compose", id_str, "action"]) => {
             #[derive(Deserialize)]
             struct DockerActionBody {
@@ -360,11 +450,51 @@ fn dispatch_route(
             let message = service.docker_compose_action(id, &body.action)?;
             Ok(json!({ "ok": true, "id": id, "message": message }))
         }
+        ("GET", ["api", "v1", "git"]) => {
+            Ok(serde_json::to_value(service.git_snapshot())
+                .map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("POST", ["api", "v1", "git", "refresh"]) => {
+            Ok(serde_json::to_value(service.refresh_git())
+                .map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("POST", ["api", "v1", "git", "action"]) => {
+            #[derive(Deserialize)]
+            struct GitActionBody {
+                path: String,
+                action: String,
+            }
+            let body: GitActionBody = parse_json_body(&req.body)?;
+            let message = service.git_repo_action(&body.path, &body.action)?;
+            Ok(json!({ "ok": true, "path": body.path, "action": body.action, "message": message }))
+        }
         ("POST", ["api", "v1", "servers", id_str, "inspect"]) => {
             let id = parse_u64(id_str, "server id")?;
             let inspection = service.inspect_server(id)?;
             Ok(serde_json::to_value(inspection)
                 .map_err(|e| PanelError::Internal(e.to_string()))?)
+        }
+        ("POST", ["api", "v1", "servers", id_str, "stacks", stack, "action"]) => {
+            #[derive(Deserialize)]
+            struct StackActionBody {
+                action: String,
+            }
+            let id = parse_u64(id_str, "server id")?;
+            let decoded_stack = percent_decode(stack);
+            let body: StackActionBody = parse_json_body(&req.body)?;
+            let message = service.server_stack_action(id, &decoded_stack, &body.action)?;
+            Ok(json!({ "ok": true, "server_id": id, "stack": decoded_stack, "message": message }))
+        }
+        ("GET", ["api", "v1", "servers", id_str, "stacks", stack, "logs"]) => {
+            let id = parse_u64(id_str, "server id")?;
+            let decoded_stack = percent_decode(stack);
+            let tail = req
+                .query
+                .get("tail")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(50);
+            let lines = service.server_stack_logs(id, &decoded_stack, tail)?;
+            Ok(json!({ "server_id": id, "stack": decoded_stack, "lines": lines }))
         }
         ("POST", ["api", "v1", "servers", id_str, "commands", cmd_id_str, "run"]) => {
             let id = parse_u64(id_str, "server id")?;

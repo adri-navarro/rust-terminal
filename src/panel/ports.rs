@@ -1,6 +1,6 @@
 //! Ports (traits) and storage adapters for the `panel` bounded context.
 
-use super::domain::{PanelError, PanelMode, Shortcut};
+use super::domain::{PanelError, PanelMode, Shortcut, TabDto};
 use crate::agents::{ApprovalDecision, PendingApproval, TabProbeInput};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -24,6 +24,18 @@ pub trait PanelBridge: Send + Sync {
 
     fn run_in_terminal(&self, _command: &str, _directory: Option<&str>) -> Result<(), String> {
         Err("Running commands inside a terminal tab requires GUI mode".to_string())
+    }
+
+    fn tabs(&self) -> Vec<TabDto> {
+        Vec::new()
+    }
+
+    fn focus_tab(&self, _index: usize) -> Result<(), String> {
+        Err("Focusing terminal tabs requires GUI mode".to_string())
+    }
+
+    fn send_tab_input(&self, _index: usize, _bytes: Vec<u8>) -> Result<(), String> {
+        Err("Sending input to terminal tabs requires GUI mode".to_string())
     }
 }
 

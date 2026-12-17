@@ -106,6 +106,13 @@ pub enum UserEvent {
         command: String,
         directory: Option<String>,
     },
+    PanelFocusTab {
+        index: usize,
+    },
+    PanelSendTabInput {
+        index: usize,
+        bytes: Vec<u8>,
+    },
 }
 
 
@@ -1017,7 +1024,24 @@ impl TerminalApp {
                 }
             })
             .collect();
+        let active_idx = self.active_tab;
+        let tab_dtos: Vec<crate::panel::TabDto> = probes
+            .iter()
+            .map(|p| crate::panel::TabDto {
+                index: p.tab_index,
+                title: p.title.clone(),
+                cwd: p.cwd.clone(),
+                active: p.tab_index == active_idx,
+                has_bell: p.has_bell,
+                shell_pid: p.shell_pid,
+                last_output_elapsed_secs: p.last_output_elapsed_secs.max(0.0) as u64,
+                tail_lines: p.screen_tail.lines().map(str::to_string).collect(),
+                agent_status: None,
+                agent_name: None,
+            })
+            .collect();
         self.panel_bridge.set_tab_probes(probes.clone());
+        self.panel_bridge.set_tabs(tab_dtos);
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
             let entries = scan_agents(&probes);
@@ -1908,6 +1932,12 @@ impl ApplicationHandler<UserEvent> for TerminalApp {
             }
             UserEvent::PanelRunInTerminal { command, directory } => {
                 self.run_panel_command_in_tab(&command, directory.as_deref());
+            }
+            UserEvent::PanelFocusTab { index } => {
+                self.focus_tab_from_panel(index);
+            }
+            UserEvent::PanelSendTabInput { index, bytes } => {
+                self.send_tab_input_from_panel(index, bytes);
             }
         }
     }

@@ -493,8 +493,8 @@ pub(crate) fn render_agents_sidebar(
             let pill_bg = match filter {
                 AgentFilter::All => theme.surface_alt,
                 AgentFilter::Waiting => theme.warning.dim(theme.bg),
-                AgentFilter::Done => theme.info.dim(theme.bg),
-                AgentFilter::Working => theme.success.dim(theme.bg),
+                AgentFilter::Done => theme.success.dim(theme.bg),
+                AgentFilter::Working => theme.info.dim(theme.bg),
             };
             canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5, pill_bg, 235);
         }
@@ -508,13 +508,13 @@ pub(crate) fn render_agents_sidebar(
             match filter {
                 AgentFilter::All => theme.fg,
                 AgentFilter::Waiting => theme.warning,
-                AgentFilter::Done => theme.info,
-                AgentFilter::Working => theme.success,
+                AgentFilter::Done => theme.success,
+                AgentFilter::Working => theme.info,
             }
         } else if *filter == AgentFilter::Waiting && waiting_count > 0 {
             theme.warning
         } else if *filter == AgentFilter::Done && !view.unread_done_pids.is_empty() {
-            theme.info
+            theme.success
         } else {
             theme.fg_muted
         };
@@ -726,8 +726,8 @@ pub(crate) fn render_agents_sidebar(
         } else {
             match eff_status {
                 AgentStatus::Waiting => theme.warning,
-                AgentStatus::Done => theme.info,
-                AgentStatus::Working => theme.success,
+                AgentStatus::Done => theme.success,
+                AgentStatus::Working => theme.info,
             }
         };
 
@@ -741,7 +741,7 @@ pub(crate) fn render_agents_sidebar(
         } else if is_active_tab || is_menu_target {
             theme.accent
         } else if is_unread_done {
-            theme.info
+            theme.success
         } else {
             theme.border
         };

@@ -5,7 +5,7 @@ use crate::commands::{CommandManager, expand_directory};
 use crate::docker::DockerManager;
 use crate::monitor::SystemMonitor;
 use crate::panel::{
-    ApprovalDto, PairingPayload, PanelBridge, PanelMode, PanelService, PanelSseEvent,
+    ApprovalDto, PairingPayload, PanelBridge, PanelMode, PanelService, PanelSseEvent, TabDto,
     TomlShortcutStore, generate_token, start_panel_server,
 };
 use crate::servers::ServerManager;
@@ -18,6 +18,7 @@ use winit::event_loop::EventLoopProxy;
 pub(crate) struct GuiPanelBridge {
     proxy: EventLoopProxy<UserEvent>,
     tab_probes: Mutex<Vec<TabProbeInput>>,
+    tabs: Mutex<Vec<TabDto>>,
     approvals: Mutex<Vec<PendingApproval>>,
 }
 
@@ -26,12 +27,17 @@ impl GuiPanelBridge {
         Arc::new(Self {
             proxy,
             tab_probes: Mutex::new(Vec::new()),
+            tabs: Mutex::new(Vec::new()),
             approvals: Mutex::new(Vec::new()),
         })
     }
 
     pub(crate) fn set_tab_probes(&self, probes: Vec<TabProbeInput>) {
         *self.tab_probes.lock().unwrap_or_else(|e| e.into_inner()) = probes;
+    }
+
+    pub(crate) fn set_tabs(&self, tabs: Vec<TabDto>) {
+        *self.tabs.lock().unwrap_or_else(|e| e.into_inner()) = tabs;
     }
 
     pub(crate) fn push_approval(&self, req: PendingApproval) {
@@ -93,6 +99,33 @@ impl PanelBridge for GuiPanelBridge {
             })
             .map_err(|_| "GUI event loop closed".to_string())
     }
+
+    fn tabs(&self) -> Vec<TabDto> {
+        self.tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn focus_tab(&self, index: usize) -> Result<(), String> {
+        let count = self.tabs.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if index >= count {
+            return Err(format!("Tab index {index} out of range (open tabs: {count})"));
+        }
+        self.proxy
+            .send_event(UserEvent::PanelFocusTab { index })
+            .map_err(|_| "GUI event loop closed".to_string())
+    }
+
+    fn send_tab_input(&self, index: usize, bytes: Vec<u8>) -> Result<(), String> {
+        let count = self.tabs.lock().unwrap_or_else(|e| e.into_inner()).len();
+        if index >= count {
+            return Err(format!("Tab index {index} out of range (open tabs: {count})"));
+        }
+        self.proxy
+            .send_event(UserEvent::PanelSendTabInput { index, bytes })
+            .map_err(|_| "GUI event loop closed".to_string())
+    }
 }
 
 impl TerminalApp {
@@ -122,6 +155,7 @@ impl TerminalApp {
             DockerManager::load(),
             ServerManager::load(),
         );
+        service.set_git_scan_roots(self.cfg.git_scan_roots.clone());
 
         match start_panel_server(
             &self.cfg.panel.bind,
@@ -245,14 +279,50 @@ impl TerminalApp {
         if !self.spawn_tab(cwd) {
             return;
         }
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+        if !command.trim().is_empty()
+            && let Some(tab) = self.tabs.get_mut(self.active_tab)
+        {
             let line = format!("{command}\r");
             tab.write_bytes(line.as_bytes());
         }
         self.last_input = Instant::now();
         self.cursor_blink_on = true;
         let short: String = command.chars().take(48).collect();
-        self.show_toast(format!("Panel: {short}"));
+        let toast = if short.trim().is_empty() {
+            "Panel: opened terminal".to_string()
+        } else {
+            format!("Panel: {short}")
+        };
+        self.show_toast(toast);
         self.request_redraw();
+    }
+
+    pub(crate) fn focus_tab_from_panel(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.palette.open = false;
+        self.usage.open = false;
+        self.monitor.open = false;
+        self.commands.open = false;
+        self.servers.open = false;
+        self.settings.close();
+        self.docker.open = false;
+        self.git.open = false;
+        self.markdown.open = false;
+        self.select_tab(index);
+        if let Some(ref w) = self.window {
+            w.focus_window();
+        }
+        self.request_redraw();
+    }
+
+    pub(crate) fn send_tab_input_from_panel(&mut self, index: usize, bytes: Vec<u8>) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.write_bytes(&bytes);
+            self.last_input = Instant::now();
+            self.cursor_blink_on = true;
+            self.request_redraw();
+        }
     }
 }

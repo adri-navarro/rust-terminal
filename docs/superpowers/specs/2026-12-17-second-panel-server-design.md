@@ -133,14 +133,23 @@ JSON encoded in the QR code scanned once by `second-panel-android`:
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/api/v1/health` | No | `{ "ok": true, "protocol": 1, "version": "0.1.0", "host": "...", "mode": "gui" \| "headless" }` |
-| `GET` | `/api/v1/snapshot` | Yes | Full initial state: `host`, `usage`, `monitor`, `agents`, `approvals`, `commands`, `shortcuts`, `docker`, `servers` |
+| `GET` | `/api/v1/snapshot` | Yes | Full initial state: `host`, `usage`, `monitor`, `system`, `tabs`, `agents`, `approvals`, `commands`, `shortcuts`, `docker`, `servers`, `git` |
 | `GET` | `/api/v1/usage?range=5h\|24h\|7d\|30d\|all` | Yes | Usage & subscription quotas (`quota_5h`, `quota_weekly`, tokens, cost, top models) |
 | `GET` | `/api/v1/monitor?sort=cpu\|mem\|pid\|name&limit=30&q=` | Yes | CPU, cores, history, RAM/swap, disks, filtered/sorted processes |
+| `GET` | `/api/v1/system` | Yes | Live host audio (volume/mute), battery, and now-playing media state |
+| `GET` | `/api/v1/tabs` | Yes | Open GUI terminal tabs (title, CWD, active, bell, agent badge, tail lines) |
+| `GET` | `/api/v1/tabs/{index}/tail?lines=40` | Yes | Last N non-empty output lines of a terminal tab |
+| `GET` | `/api/v1/git` | Yes | Local Git repositories across configured `git_scan_roots` (branch, dirty, ahead/behind) |
+| `GET` | `/api/v1/commands` | Yes | List all saved commands (`commands.toml`) |
+| `GET` | `/api/v1/docker/containers/{id}/logs?tail=50` | Yes | Last N log lines of a local Docker container |
+| `GET` | `/api/v1/servers/{id}/stacks/{stack}/logs?tail=50` | Yes | Last N log lines of an inspected remote VPS Compose stack over SSH |
 | `GET` | `/api/v1/events` | Yes | **SSE stream** (`text/event-stream`) pushing live updates |
 
 ### SSE Event Types (`GET /api/v1/events`)
 - `event: monitor` — every 2 s (CPU, memory, top N processes)
-- `event: agents` — every 2 s (active agents list + statuses)
+- `event: system` — every 5 s or after any system action (volume, mute, battery, now-playing)
+- `event: tabs` — every 2 s in GUI mode (open tabs, active flag, bell, tail preview, agent badge)
+- `event: agents` — every 2 s (active agents list + statuses + tab tail lines)
 - `event: usage` — every 15 s or on manual refresh (5h + weekly quotas & token stats)
 - `event: approval_requested` — immediate push when a `PreToolUse` hook connects
 - `event: approval_dismissed` — immediate push when resolved elsewhere (e.g. GUI sidebar or ntfy)
@@ -148,6 +157,7 @@ JSON encoded in the QR code scanned once by `second-panel-android`:
 - `event: shortcuts` — immediately when shortcuts are created, updated, reordered, or deleted
 - `event: docker` — every 5 s or on compose action change (compose dirs + running containers)
 - `event: servers` — on server list / VPS inspection update
+- `event: git` — every 15 s (when `git_scan_roots` is configured) or on manual refresh / repo action
 - `event: ping` — every 15 s keep-alive
 
 ### Action Endpoints
@@ -157,6 +167,9 @@ JSON encoded in the QR code scanned once by `second-panel-android`:
 | `POST` | `/api/v1/monitor/processes/{pid}/signal` | `{ "signal": "term" \| "kill" }` | Send `SIGTERM` or `SIGKILL` |
 | `POST` | `/api/v1/agents/approvals/{id}` | `{ "decision": "allow" \| "deny" }` | Resolve a live agent approval |
 | `POST` | `/api/v1/agents/{pid}/stop` | `{}` | Send `SIGTERM` to an agent PID |
+| `POST` | `/api/v1/commands` | `{ "name": "...", "command": "...", "directory": "..." }` | Create a saved command, persists & broadcasts `commands` |
+| `PUT` | `/api/v1/commands/{id}` | `{ "name": "...", "command": "...", "directory": "..." }` | Update a saved command, persists & broadcasts `commands` |
+| `DELETE` | `/api/v1/commands/{id}` | `{}` | Stop (if running) & delete a saved command, persists & broadcasts `commands` |
 | `POST` | `/api/v1/commands/{id}/start` | `{}` | Start saved command |
 | `POST` | `/api/v1/commands/{id}/stop` | `{}` | Stop running saved command |
 | `GET` | `/api/v1/shortcuts` | `{}` | List all configured shortcuts (`panel_shortcuts.toml`) |
@@ -164,9 +177,15 @@ JSON encoded in the QR code scanned once by `second-panel-android`:
 | `PUT` | `/api/v1/shortcuts/{id}` | `ShortcutInput` | Update an existing shortcut, persists & broadcasts `shortcuts` |
 | `DELETE` | `/api/v1/shortcuts/{id}` | `{}` | Delete a shortcut, persists & broadcasts `shortcuts` |
 | `POST` | `/api/v1/shortcuts/reorder` | `{ "ids": [...] }` | Reorder shortcuts grid, persists & broadcasts `shortcuts` |
-| `POST` | `/api/v1/shortcuts/{id}/trigger` | `{}` | Execute typed shortcut (`open_app`, `open_url`, `run_command`) |
+| `POST` | `/api/v1/system/action` | `{ "op": "...", "value"?: 60, "text"?: "..." }` | Execute system control (`volume_up/down/mute/set`, `brightness_up/down`, `media_play_pause/next/prev`, `lock_screen`, `sleep_display`, `toggle_dnd`, `paste_text`, `keystroke`) |
+| `POST` | `/api/v1/tabs/{index}/focus` | `{}` | Focus a GUI terminal tab and bring window to front |
+| `POST` | `/api/v1/tabs/{index}/input` | `{ "key"?: "ctrl_c", "text"?: "y", "enter"?: true }` | Send quick key or text input to a GUI terminal tab |
+| `POST` | `/api/v1/shortcuts/{id}/trigger` | `{}` | Execute typed shortcut (`open_app`, `open_url`, `run_command`, `system`) |
 | `POST` | `/api/v1/docker/compose/{id}/action` | `{ "action": "up" \| "down" \| "restart" \| "rebuild" }` | Run Docker Compose action |
+| `POST` | `/api/v1/git/refresh` | `{}` | Rescan configured `git_scan_roots` and broadcast `git` |
+| `POST` | `/api/v1/git/action` | `{ "path": "...", "action": "fetch" \| "pull" \| "open_terminal" }` | Run Git action on a scanned repository |
 | `POST` | `/api/v1/servers/{id}/inspect` | `{}` | Trigger non-interactive SSH VPS Compose stack inspection |
+| `POST` | `/api/v1/servers/{id}/stacks/{stack}/action` | `{ "action": "up" \| "restart" \| "down" }` | Run Docker Compose action on an inspected remote VPS stack over SSH |
 | `POST` | `/api/v1/servers/{id}/commands/{cmd_id}/run` | `{}` | Run a saved server command (in GUI tab if embedded, or non-interactive SSH) |
 
 ---

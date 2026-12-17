@@ -280,8 +280,24 @@ impl RemoteStack {
         format!("{} up -d", self.compose_prefix())
     }
 
+    pub fn compose_restart_cmd(&self) -> String {
+        format!("{} restart", self.compose_prefix())
+    }
+
+    pub fn compose_down_cmd(&self) -> String {
+        format!("{} down", self.compose_prefix())
+    }
+
     pub fn compose_logs_cmd(&self) -> String {
         format!("{} logs -f --tail=100", self.compose_prefix())
+    }
+
+    pub fn compose_logs_tail_cmd(&self, tail: usize) -> String {
+        format!(
+            "{} logs --no-color --tail={}",
+            self.compose_prefix(),
+            tail.clamp(1, 200)
+        )
     }
 
     pub fn shell_cmd(&self) -> String {
